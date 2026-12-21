@@ -516,6 +516,11 @@ impl Db {
                jira_key TEXT NOT NULL,
                created_at TEXT NOT NULL,
                PRIMARY KEY(repo, branch));
+             CREATE TABLE IF NOT EXISTS dora_remote_linked(
+               pr_url TEXT NOT NULL,
+               jira_key TEXT NOT NULL COLLATE NOCASE,
+               linked_at TEXT NOT NULL,
+               PRIMARY KEY(pr_url, jira_key));
              PRAGMA foreign_keys=ON;",
         )?;
         let has_meta = conn.prepare("SELECT 1 FROM pragma_table_info('todos') WHERE name='meta'")?.exists([])?;
@@ -1514,6 +1519,26 @@ impl Db {
         self.conn.execute(
             "INSERT OR REPLACE INTO dora_branch_jira(repo, branch, jira_key, created_at) VALUES(?1, ?2, ?3, ?4)",
             params![repo, branch, joined, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn dora_is_remote_linked(&self, pr_url: &str, jira_key: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM dora_remote_linked WHERE pr_url=?1 AND jira_key=?2 COLLATE NOCASE",
+                params![pr_url, jira_key],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    pub fn dora_mark_remote_linked(&self, pr_url: &str, jira_key: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO dora_remote_linked(pr_url, jira_key, linked_at) VALUES(?1, ?2, ?3)",
+            params![pr_url, jira_key.trim().to_uppercase(), now()],
         )?;
         Ok(())
     }

@@ -68,6 +68,7 @@ pub enum AlertKind {
     UnlinkedPr,
     MergedJiraOpen,
     PrOpenJiraTodo,
+    PrOpenJiraDone,
     ApprovedUnmerged,
     WaitingReview,
     StaleWip,
@@ -475,6 +476,7 @@ pub fn evaluate_with_config(db: &Db, now: DateTime<Utc>, cfg: &Config) -> Result
         .collect();
     let mut merged_alerted_jira: HashSet<String> = HashSet::new();
     let mut todo_alerted_jira: HashSet<String> = HashSet::new();
+    let mut done_open_alerted_jira: HashSet<String> = HashSet::new();
     let mut pr_branches: HashSet<(String, String)> = HashSet::new();
     for pr in &prs {
         if pr.state == "CLOSED" || !org_allowed(&pr.repo_full) {
@@ -572,6 +574,27 @@ pub fn evaluate_with_config(db: &Db, now: DateTime<Utc>, cfg: &Config) -> Result
                         headline: format!("{pr_label} is open, but {key} is still '{jstatus}' in Jira"),
                         detail: format!(
                             "Jira never recorded work starting on {key}, which distorts DORA coding & review time. Approve to move {key} to {} and attach the PR.",
+                            stage.label()
+                        ),
+                        jira_key: Some(key.clone()),
+                        pr_url: Some(pr.url.clone()),
+                        suggested_jira_key: Some(key.clone()),
+                        suggested_stage: Some(stage),
+                        fixable: true,
+                    });
+                }
+
+                // 1c-bis. PR still open, but Jira ticket was already marked Done
+                if is_open && jira_done && done_open_alerted_jira.insert(key.clone()) {
+                    let stage = if pr.is_draft { Stage::Start } else { Stage::Review };
+                    alerts.push(Alert {
+                        id: format!("pr_open_jira_done:{key}:{}#{}", pr.repo_full, pr.number),
+                        severity: Severity::High,
+                        kind: AlertKind::PrOpenJiraDone,
+                        metric: "Cycle Time / Drift".into(),
+                        headline: format!("{pr_label} is still open, but {key} is already '{jstatus}' in Jira"),
+                        detail: format!(
+                            "Closing {key} while its PR is still open cuts DORA Cycle Time short. Reopen {key} to {} or relink {pr_label} to an active ticket.",
                             stage.label()
                         ),
                         jira_key: Some(key.clone()),
@@ -1056,6 +1079,7 @@ pub fn apply_fix(db: &Db, plan: &FixPlan) -> Result<Vec<String>> {
             }
             FixStep::JiraRemoteLink { jira_key, pr_url, title } => {
                 jira::add_remote_link(&cfg, jira_key, pr_url, title)?;
+                let _ = db.dora_mark_remote_linked(pr_url, jira_key);
                 done.push(format!("Attached PR link on Jira {jira_key}"));
                 touched_jira.insert(jira_key.clone());
             }
@@ -1666,6 +1690,44 @@ pub fn auto_reconcile(db: &Db) -> Result<Vec<String>> {
         }
     }
 
+    // 3. Ensure every linked PR (including ones created with [KEY] already in the title) has its Jira remote link attached
+    let dora_orgs: Vec<String> = cfg
+        .dora_orgs
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !dora_orgs.is_empty() {
+        let recent_cutoff = (Utc::now() - chrono::Duration::days(MERGED_LOOKBACK_DAYS)).to_rfc3339();
+        for pr in db.prs(None, None, 60).unwrap_or_default() {
+            if pr.state == "CLOSED" {
+                continue;
+            }
+            let owner = pr.repo_full.split('/').next().unwrap_or("").to_lowercase();
+            if !dora_orgs.iter().any(|o| o == &owner) {
+                continue;
+            }
+            if pr.state == "MERGED" && pr.merged_at.as_deref().unwrap_or("") < recent_cutoff.as_str() {
+                continue;
+            }
+            for key in pr.all_jira_keys() {
+                if db.resolve(&key).is_err() || db.dora_is_remote_linked(&pr.url, &key).unwrap_or(false) {
+                    continue;
+                }
+                let title = format!("PR #{}: {}", pr.number, pr.title);
+                match jira::add_remote_link(&cfg, &key, &pr.url, &title) {
+                    Ok(()) => {
+                        let _ = db.dora_mark_remote_linked(&pr.url, &key);
+                        actions.push(format!("Attached PR link {}#{} -> Jira {key}", pr.repo, pr.number));
+                    }
+                    Err(e) => actions.push(format!("Attach remote link failed for {}#{} -> {key}: {e:#}", pr.repo, pr.number)),
+                }
+            }
+        }
+    }
+
     Ok(actions)
 }
 
@@ -2129,6 +2191,52 @@ mod tests {
         assert_eq!(pr1_after.all_jira_keys(), vec!["ENG-51"]);
         assert_eq!(db.prs_for_jira("ENG-50").unwrap().len(), 0);
         assert_eq!(db.prs_for_jira("ENG-51").unwrap().len(), 2);
+
+        // Remote-link tracking is idempotent per (pr_url, jira_key)
+        assert!(!db.dora_is_remote_linked(pr1_url, "ENG-51").unwrap());
+        db.dora_mark_remote_linked(pr1_url, "ENG-51").unwrap();
+        assert!(db.dora_is_remote_linked(pr1_url, "ENG-51").unwrap());
+        assert!(!db.dora_is_remote_linked(pr2_url, "ENG-51").unwrap());
+
+        // An OPEN PR pointing at a Done Jira ticket triggers PrOpenJiraDone
+        db.upsert_jira(&JiraIssue {
+            key: "ENG-52".into(),
+            summary: "Already closed prematurely".into(),
+            status: "Done".into(),
+            status_category: Some("done".into()),
+            status_since: Some("2026-12-21T13:00:00Z".into()),
+            updated_at: Some("2026-12-21T13:00:00Z".into()),
+            done: true,
+            url: Some("https://example.atlassian.net/browse/ENG-52".into()),
+            project: Some("ENG".into()),
+        })
+        .unwrap();
+        db.upsert_pr(&PullRequest {
+            url: "https://github.com/org/api/pull/99".into(),
+            repo: "api".into(),
+            repo_full: "org/api".into(),
+            number: 99,
+            title: "[ENG-52] still open work".into(),
+            state: "OPEN".into(),
+            is_draft: false,
+            branch: "feat/eng-52".into(),
+            body: String::new(),
+            created_at: "2026-12-21T12:00:00Z".into(),
+            updated_at: "2026-12-21T14:00:00Z".into(),
+            merged_at: None,
+            first_commit_at: None,
+            review_decision: None,
+            review_count: 0,
+            additions: 30,
+            deletions: 5,
+            jira_key: Some("ENG-52".into()),
+            jira_keys: vec!["ENG-52".into()],
+            linked_manually: false,
+            synced_at: String::new(),
+        })
+        .unwrap();
+        let alerts3 = evaluate_with_config(&db, now, &Config::default()).unwrap();
+        assert!(alerts3.iter().any(|a| a.kind == AlertKind::PrOpenJiraDone && a.jira_key.as_deref() == Some("ENG-52")));
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
