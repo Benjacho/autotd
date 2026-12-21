@@ -15,7 +15,7 @@ When you ship fast across Claude Code, T3 Code, and multiple repositories, two t
 
 - **Automatic memory across agents and repos** — Silently digests your Claude Code, T3 Code, and Antigravity sessions alongside your git commits, unmerged branches, and working trees. Every new session starts with fresh context automatically, and past decisions stay searchable from the terminal or MCP.
 - **Jira & DORA hygiene without living in Jira** — Tracks your open and merged GitHub PRs, correlates them to Jira issues, and flags real DORA drift: unlinked PRs, merged PRs whose ticket is still open, stale `In Progress` WIP, and PRs waiting on review.
-- **Approve-to-fix or full autopilot** — Start safe with one-keystroke previews built from live Jira workflow transitions (supporting multi-step boards and never skipping `In Progress` before `Done`). When ready, turn on opt-in AI triage to automatically link follow-up PRs, create clean tickets with human titles and descriptions, and skip noise like Dependabot bumps.
+- **Approve-to-fix or full autopilot** — Start safe with one-keystroke previews built from live Jira workflow transitions (supporting multi-step boards and never skipping `In Progress` before `Done`). When ready, turn on opt-in AI triage to group related PRs across repos under one Jira ticket (many PRs → 1 ticket), create clean tickets for genuinely new work, and skip noise like Dependabot bumps.
 - **Side-project safe** — Scoped to your work GitHub organization(s) so personal repos and local scratch branches never leak into company Jira.
 - **Daily brief & return notes** — Generates a concise, one-screen morning brief and "while you were away" summaries from real git and session activity — grounded in commits, not guesses.
 - **Local-first** — Single SQLite database on your machine. No SaaS account, no cloud sync required.
@@ -78,8 +78,8 @@ td config set dora_triage_lang en             # language for generated tickets (
 How `pushed_branch` works:
 1. Local-only scratch worktrees are ignored.
 2. Push a branch to `origin` → `td` triages it, creates or links a Jira ticket, and moves it to **In Progress**.
-3. Open a PR → `td` reuses the same ticket (no duplicates), prefixes `[KEY-123]` on the PR, attaches the link, and moves Jira to **Review**.
-4. Merge the PR → `td` advances Jira through your workflow to **Done**.
+3. Open a PR → `td` reuses the same ticket (or links related PRs across repos to an existing ticket covering the same work), prefixes `[KEY-123]` on the PR, attaches the link, and moves Jira to **Review**.
+4. Merge the PR → once all linked PRs for that ticket have merged, `td` advances Jira through your workflow to **Done**.
 
 ---
 
