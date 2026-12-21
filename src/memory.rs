@@ -622,11 +622,11 @@ pub fn repo_name(dir: &Path) -> String {
     main_tree(dir).map(|(n, _)| n).unwrap_or_else(|| dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
 }
 
-/// A repository given as a path (".", "~/x", "/x/y") or by name → its name.
+/// A repository given as a path (".", "~/x", "/x/y", "C:\x\y") or by name → its name.
 pub fn resolve_repo(arg: &str) -> String {
     let arg = arg.trim();
-    if arg.contains('/') || arg.starts_with('.') || arg.starts_with('~') {
-        let path = match arg.strip_prefix("~/") {
+    if arg.contains('/') || arg.contains('\\') || arg.starts_with('.') || arg.starts_with('~') {
+        let path = match arg.strip_prefix("~/").or_else(|| arg.strip_prefix("~\\")) {
             Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
             None => PathBuf::from(arg),
         };
@@ -761,7 +761,7 @@ pub fn scan(db: &Db) -> Result<Vec<(String, usize)>> {
         .split(',')
         .map(str::trim)
         .filter(|r| !r.is_empty())
-        .map(|root| match root.strip_prefix("~/") {
+        .map(|root| match root.strip_prefix("~/").or_else(|| root.strip_prefix("~\\")) {
             Some(rest) => home.join(rest),
             None => PathBuf::from(root),
         })
@@ -1010,15 +1010,25 @@ fn run(db: &Db, since: DateTime<Local>) -> Result<Report> {
 
 /// Start a refresh in a separate process, so it finishes even if the caller exits.
 pub fn spawn_refresh() -> Result<()> {
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    Command::new(std::env::current_exe()?)
-        .args(["memory", "--refresh"])
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["memory", "--refresh"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()?;
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    cmd.spawn()?;
     Ok(())
 }
 
@@ -1363,7 +1373,7 @@ impl WorkContext {
             })).collect::<Vec<_>>(),
             "pull_requests": self.prs.iter().map(|p| json!({
                 "repo": p.repo, "number": p.number, "title": p.title, "state": p.state,
-                "draft": p.is_draft, "branch": p.branch, "jira_key": p.jira_key, "url": p.url
+                "draft": p.is_draft, "branch": p.branch, "jira_key": p.jira_key, "jira_keys": p.all_jira_keys(), "url": p.url
             })).collect::<Vec<_>>(),
             "dora_alerts": self.dora_alerts,
             "recent_commits": self.commits.iter().map(commit_line).collect::<Vec<_>>(),
@@ -1413,7 +1423,7 @@ impl WorkContext {
         if !self.prs.is_empty() {
             out.push_str("\nPULL REQUESTS\n");
             for p in &self.prs {
-                let jira = p.jira_key.as_deref().unwrap_or("no Jira key");
+                let jira = p.jira_keys_label().unwrap_or_else(|| "no Jira key".into());
                 let st = if p.state == "OPEN" && p.is_draft { "DRAFT" } else { p.state.as_str() };
                 out.push_str(&format!("  [{}] {}#{} ({jira}) {}\n", st, p.repo, p.number, p.title));
             }
@@ -1561,7 +1571,8 @@ mod tests {
         let older = session_short_json(&db, &s, false);
         assert_eq!((older["open"].as_array().unwrap().len(), older["done"].as_array().unwrap().len()), (2, 0));
         assert!(session_short_text(&db, &s, false).contains("(9 more items: td memory --repo shop)"));
-        std::fs::remove_dir_all(dir).unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1659,7 +1670,8 @@ mod tests {
         assert_eq!(db.project_goals().unwrap(), vec![("Shop".to_string(), true, Some("Checkout converts at 3%".to_string()), Some("2026-12-15".to_string()))]);
         db.set_goal("shop", Some(""), None).unwrap();
         assert_eq!(db.project_goals().unwrap()[0].2, None);
-        std::fs::remove_dir_all(dir).unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1694,6 +1706,6 @@ mod tests {
         assert!(sc.facts.iter().any(|f| f.starts_with("branch 'discount': 1 commit(s) not in main")), "{:?}", sc.facts);
         assert!(sc.facts.iter().any(|f| f.starts_with("not committed on branch 'discount': 1 file(s)") && f.ends_with("c.txt")), "{:?}", sc.facts);
         assert!(sc.last.is_some());
-        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }

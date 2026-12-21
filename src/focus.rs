@@ -29,6 +29,7 @@ const JIRA_SYNC_MINUTES: i64 = 20;
 const MEMORY_MINUTES: i64 = 10;
 /// Coming back after at least this long gets a note on what the agents did meanwhile.
 const MIN_AWAY_SECS: i64 = 10 * 60;
+#[cfg(target_os = "macos")]
 const LABEL: &str = "com.benjacho.td.watch";
 /// While a Claude Code session is being written, time without input still counts as work, up to this long.
 const SESSION_GRACE_SECS: f64 = 15.0 * 60.0;
@@ -85,13 +86,29 @@ fn effective_idle(hid: f64) -> f64 {
     hid.min(session_idle_secs().unwrap_or(hid))
 }
 
-/// Seconds since the last keyboard or mouse input (macOS).
+/// Seconds since the last keyboard or mouse input, when the OS exposes it.
 pub fn idle_secs() -> Option<f64> {
-    let out = Command::new("ioreg").args(["-c", "IOHIDSystem"]).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().find(|l| l.contains("HIDIdleTime"))?;
-    let nanos: f64 = line.rsplit('=').next()?.trim().parse().ok()?;
-    Some(nanos / 1e9)
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("ioreg").args(["-c", "IOHIDSystem"]).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text.lines().find(|l| l.contains("HIDIdleTime"))?;
+        let nanos: f64 = line.rsplit('=').next()?.trim().parse().ok()?;
+        Some(nanos / 1e9)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new("xprintidle").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let ms: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+        Some(ms / 1000.0)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
 }
 
 pub(crate) fn ts(t: DateTime<Local>) -> String {
@@ -136,16 +153,26 @@ pub fn summary(blocks: &[Focus]) -> Option<String> {
 }
 
 fn notify(message: &str) {
-    let script = format!("display notification \"{}\" with title \"td\"", message.replace('"', "'"));
-    let _ = Command::new("osascript").args(["-e", &script]).output();
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!("display notification \"{}\" with title \"td\"", message.replace('"', "'"));
+        let _ = Command::new("osascript").args(["-e", &script]).output();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("notify-send").args(["td", message]).output();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = message;
+    }
 }
 
 pub fn watch() -> Result<()> {
     let db = Db::open()?;
-    if idle_secs().is_none() {
-        bail!("cannot read the idle time on this system (only macOS is supported for now)");
-    }
-    // (block id, start, seconds of work at which the next pomodoro notification fires)
+    // On platforms without HID idle reporting (headless Linux, Wayland, Windows),
+    // background Jira/PR sync, DORA autopilot, memory refresh, and briefs still run normally.
+    // (block id, start, seconds of work at which the next milestone fires)
     let mut block: Option<(i64, DateTime<Local>, i64)> = None;
     let mut last_poll = Local::now();
     // the day whose brief is known to exist, and when writing one was last tried
@@ -658,7 +685,29 @@ pub(crate) fn ask_model(prompt: &str, model: &str) -> Result<String> {
 /// the PATH can itself reach into a guarded one.
 fn claude_bin() -> PathBuf {
     let home = dirs::home_dir().unwrap_or_default();
-    [home.join(".local/bin/claude"), home.join(".claude/local/claude"), PathBuf::from("/opt/homebrew/bin/claude"), PathBuf::from("/usr/local/bin/claude")]
+    #[cfg(windows)]
+    let candidates = {
+        let mut v = vec![
+            home.join(".local/bin/claude.exe"),
+            home.join(".claude/local/claude.exe"),
+        ];
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            v.push(PathBuf::from(&local).join("Programs/claude/claude.exe"));
+            v.push(PathBuf::from(&local).join("AnthropicClaude/claude.exe"));
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            v.push(PathBuf::from(appdata).join("npm/claude.cmd"));
+        }
+        v
+    };
+    #[cfg(not(windows))]
+    let candidates = [
+        home.join(".local/bin/claude"),
+        home.join(".claude/local/claude"),
+        PathBuf::from("/opt/homebrew/bin/claude"),
+        PathBuf::from("/usr/local/bin/claude"),
+    ];
+    candidates
         .into_iter()
         .find(|p| p.exists())
         .unwrap_or_else(|| PathBuf::from("claude"))
@@ -670,9 +719,21 @@ pub(crate) fn run_claude(args: &[&str], prompt: &str, dir: &std::path::Path, max
     use std::io::Read;
     let bin = claude_bin();
     let mut cmd = Command::new(&bin);
-    // td's own calls need no more than the system folders and the one `claude` is in
+    // On Unix, narrow PATH to system folders + claude's folder so macOS guarded directories aren't probed.
+    // On Windows, preserve PATH (needed for System32/node/DLLs) and prepend claude's folder if absolute.
+    #[cfg(unix)]
     if let Some(dir) = bin.parent().filter(|d| d.is_absolute()) {
         cmd.env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin", dir.display()));
+    }
+    #[cfg(windows)]
+    if let Some(dir) = bin.parent().filter(|d| d.is_absolute()) {
+        let mut paths = vec![dir.to_path_buf()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
     }
     let mut child = cmd
         .args(args)
@@ -862,7 +923,7 @@ pub fn gather_brief(db: &Db, now: DateTime<Local>) -> Result<String> {
     if !prs.is_empty() {
         s.push_str("\nGitHub pull requests (open and recently merged, with linked Jira key if any):\n");
         for p in &prs {
-            let jira = p.jira_key.as_deref().unwrap_or("UNLINKED");
+            let jira = p.jira_keys_label().unwrap_or_else(|| "UNLINKED".into());
             let st = if p.state == "OPEN" && p.is_draft { "DRAFT" } else { p.state.as_str() };
             s.push_str(&format!("  [{st}] {}#{} ({jira}) {}\n", p.repo, p.number, p.title));
         }
@@ -936,13 +997,25 @@ pub fn write_brief(db: &Db, force: bool) -> Result<Option<db::Brief>> {
 
 /// Start writing today's brief in a separate process, so it finishes even if the caller exits.
 pub fn spawn_brief(force: bool) -> Result<()> {
-    use std::os::unix::process::CommandExt;
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.args(["brief", "--refresh"]);
     if !force {
         cmd.arg("--if-missing");
     }
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    cmd.spawn()?;
     Ok(())
 }
 
@@ -953,17 +1026,28 @@ pub fn latest_block(db: &Db) -> Result<(DateTime<Local>, DateTime<Local>)> {
     Ok((parse(&b.start).context("bad start")?, parse(&b.end).context("bad end")?))
 }
 
+#[cfg(target_os = "macos")]
 fn plist_path() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join(format!("Library/LaunchAgents/{LABEL}.plist"))
 }
 
-/// Register `td watch` to run in the background from login on.
+#[cfg(target_os = "linux")]
+fn systemd_unit_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".config"))
+        .join("systemd/user/td-watch.service")
+}
+
+/// Register `td watch` to run in the background from login on (LaunchAgent on macOS,
+/// systemd user service on Linux, Scheduled Task on Windows).
 pub fn install() -> Result<String> {
     let exe = std::env::current_exe()?;
     let log = db::data_dir().join("watch.log");
-    let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
-    let plist = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
+    #[cfg(target_os = "macos")]
+    {
+        let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>{LABEL}</string>
@@ -975,31 +1059,122 @@ pub fn install() -> Result<String> {
 <key>StandardOutPath</key><string>{}</string>
 </dict></plist>
 "#,
-        exe.display(),
-        path_env,
-        log.display(),
-        log.display()
-    );
-    let p = plist_path();
-    std::fs::create_dir_all(p.parent().unwrap())?;
-    let _ = Command::new("launchctl").args(["unload", &p.to_string_lossy()]).output();
-    std::fs::write(&p, plist)?;
-    let out = Command::new("launchctl").args(["load", "-w", &p.to_string_lossy()]).output()?;
-    if !out.status.success() {
-        bail!("launchctl load failed: {}", String::from_utf8_lossy(&out.stderr));
+            exe.display(),
+            path_env,
+            log.display(),
+            log.display()
+        );
+        let p = plist_path();
+        std::fs::create_dir_all(p.parent().unwrap())?;
+        let _ = Command::new("launchctl").args(["unload", &p.to_string_lossy()]).output();
+        std::fs::write(&p, plist)?;
+        let out = Command::new("launchctl").args(["load", "-w", &p.to_string_lossy()]).output()?;
+        if !out.status.success() {
+            bail!("launchctl load failed: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        Ok(format!("Watching in the background (starts at login). Log: {}", log.display()))
     }
-    Ok(format!("Watching in the background (starts at login). Log: {}", log.display()))
+    #[cfg(target_os = "linux")]
+    {
+        let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+        let unit = format!(
+            "[Unit]\nDescription=td background watcher\nAfter=network-online.target\n\n\
+             [Service]\nExecStart=\"{}\" watch\nRestart=on-failure\nRestartSec=10\n\
+             Environment=\"PATH={}\"\nStandardOutput=append:{}\nStandardError=append:{}\n\n\
+             [Install]\nWantedBy=default.target\n",
+            exe.display(),
+            path_env,
+            log.display(),
+            log.display()
+        );
+        let p = systemd_unit_path();
+        std::fs::create_dir_all(p.parent().unwrap())?;
+        if let Some(log_dir) = log.parent() {
+            std::fs::create_dir_all(log_dir)?;
+        }
+        std::fs::write(&p, unit)?;
+        let _ = Command::new("systemctl").args(["--user", "daemon-reload"]).output();
+        let out = Command::new("systemctl").args(["--user", "enable", "--now", "td-watch.service"]).output()?;
+        if !out.status.success() {
+            bail!("systemctl --user enable failed: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        Ok(format!("Watching in the background via systemd user service. Log: {}", log.display()))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = &log;
+        let tr = format!("\"{}\" watch", exe.display());
+        let out = Command::new("schtasks")
+            .args(["/Create", "/SC", "ONLOGON", "/TN", "td-watch", "/TR", &tr, "/F"])
+            .output()?;
+        if !out.status.success() {
+            bail!("schtasks /Create failed: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let _ = Command::new("schtasks").args(["/Run", "/TN", "td-watch"]).output();
+        Ok("Watching in the background via Windows Task Scheduler (starts at logon).".into())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (exe, log);
+        bail!("background watcher installation is not supported on this OS; run `td watch` directly")
+    }
 }
 
 pub fn uninstall() -> Result<String> {
-    let p = plist_path();
-    let _ = Command::new("launchctl").args(["unload", "-w", &p.to_string_lossy()]).output();
-    if p.exists() {
-        std::fs::remove_file(&p)?;
+    #[cfg(target_os = "macos")]
+    {
+        let p = plist_path();
+        let _ = Command::new("launchctl").args(["unload", "-w", &p.to_string_lossy()]).output();
+        if p.exists() {
+            std::fs::remove_file(&p)?;
+        }
+        Ok("Stopped watching and removed the background entry.".into())
     }
-    Ok("Stopped watching and removed the background entry.".into())
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("systemctl").args(["--user", "disable", "--now", "td-watch.service"]).output();
+        let p = systemd_unit_path();
+        if p.exists() {
+            std::fs::remove_file(&p)?;
+        }
+        let _ = Command::new("systemctl").args(["--user", "daemon-reload"]).output();
+        Ok("Stopped watching and removed the systemd user service.".into())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("schtasks").args(["/End", "/TN", "td-watch"]).output();
+        let _ = Command::new("schtasks").args(["/Delete", "/TN", "td-watch", "/F"]).output();
+        Ok("Stopped watching and removed the scheduled task.".into())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        Ok("No background entry to remove on this OS.".into())
+    }
 }
 
 pub fn running() -> bool {
-    Command::new("launchctl").args(["list", LABEL]).output().map(|o| o.status.success()).unwrap_or(false)
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("launchctl").args(["list", LABEL]).output().map(|o| o.status.success()).unwrap_or(false)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", "td-watch.service"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("schtasks")
+            .args(["/Query", "/TN", "td-watch"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
 }

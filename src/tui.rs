@@ -95,7 +95,7 @@ enum Detail {
     /// A todo, its timeline, the AI sessions that worked on it, and linked GitHub PRs.
     Todo(Todo, Vec<LogEntry>, Vec<SessionState>, Vec<PullRequest>),
     Alert(dora::Alert, Option<PullRequest>, Option<Todo>),
-    Pr(PullRequest, Option<Todo>),
+    Pr(PullRequest, Vec<(String, Option<Todo>)>),
     Project(Project, Vec<Todo>),
     /// A session state, with the task it worked on.
     Session(SessionState, Option<Todo>),
@@ -281,7 +281,10 @@ impl App {
                     .db
                     .prs(None, None, 20)?
                     .into_iter()
-                    .filter(|p| self.matches(&[&p.title, &p.repo, &p.branch, p.jira_key.as_deref().unwrap_or("")]))
+                    .filter(|p| {
+                        let jira_label = p.jira_keys_label().unwrap_or_default();
+                        self.matches(&[&p.title, &p.repo, &p.branch, &jira_label])
+                    })
                     .collect();
                 if !prs.is_empty() {
                     rows.push(Row::Header("GitHub pull requests".into(), 0));
@@ -381,8 +384,15 @@ impl App {
                 Detail::Alert(a.clone(), pr, todo)
             }
             Some(Row::Pr(p)) => {
-                let todo = p.jira_key.as_deref().and_then(|k| self.db.resolve(k).ok());
-                Detail::Pr(p.clone(), todo)
+                let todos = p
+                    .all_jira_keys()
+                    .into_iter()
+                    .map(|k| {
+                        let t = self.db.resolve(&k).ok();
+                        (k, t)
+                    })
+                    .collect();
+                Detail::Pr(p.clone(), todos)
             }
             Some(Row::Act(l, ..)) => match self.db.get(l.todo_id) {
                 Ok(t) => {
@@ -747,7 +757,8 @@ impl App {
                             }
                             Detail::Todo(t, _, _, prs) if t.jira_key.is_some() => {
                                 let key = t.jira_key.as_deref().unwrap();
-                                let stage = if prs.iter().any(|p| p.state == "MERGED") || t.status == "done" {
+                                let has_open = prs.iter().any(|p| p.state == "OPEN");
+                                let stage = if (!has_open && prs.iter().any(|p| p.state == "MERGED")) || t.status == "done" {
                                     Some(jira::Stage::Done)
                                 } else if prs.iter().any(|p| p.state == "OPEN" && !p.is_draft) {
                                     Some(jira::Stage::Review)
@@ -956,8 +967,8 @@ fn list_row<'a>(row: &'a Row, tab: Tab, day: &str, width: usize) -> ListItem<'a>
             } else {
                 ("OPEN  ", Color::Yellow)
             };
-            let jira_span = match &p.jira_key {
-                Some(k) => Span::styled(format!("{k}  "), Style::new().fg(Color::Blue)),
+            let jira_span = match p.jira_keys_label() {
+                Some(ks) => Span::styled(format!("{ks}  "), Style::new().fg(Color::Blue)),
                 None => Span::styled("UNLINKED  ", Style::new().fg(Color::Red)),
             };
             let head = format!(" {}  {}#{}  ", st_label, p.repo, p.number);
@@ -1365,7 +1376,7 @@ fn alert_detail<'a>(a: &'a dora::Alert, pr: &'a Option<PullRequest>, todo: &'a O
     lines
 }
 
-fn pr_detail<'a>(p: &'a PullRequest, todo: &'a Option<Todo>, width: usize) -> Vec<Line<'a>> {
+fn pr_detail<'a>(p: &'a PullRequest, todos: &'a [(String, Option<Todo>)], width: usize) -> Vec<Line<'a>> {
     let dim = Style::new().fg(DIM);
     let mut lines = vec![Line::from(Span::styled(p.title.as_str(), Style::new().add_modifier(Modifier::BOLD))), Line::raw("")];
     let st = if p.state == "OPEN" && p.is_draft { "DRAFT" } else { p.state.as_str() };
@@ -1376,20 +1387,23 @@ fn pr_detail<'a>(p: &'a PullRequest, todo: &'a Option<Todo>, width: usize) -> Ve
     }
     lines.push(Line::styled(p.url.as_str(), dim));
     lines.push(Line::raw(""));
-    match (&p.jira_key, todo) {
-        (Some(k), Some(t)) => {
-            lines.push(section("Linked Jira issue"));
-            lines.push(Line::from(vec![
-                Span::styled(format!("{k}  "), Style::new().fg(Color::Blue)),
-                Span::raw(t.jira_status.clone().unwrap_or_default()),
-            ]));
-            lines.extend(wrap(&t.title, width.max(20)).into_iter().map(Line::raw));
-        }
-        (Some(k), None) => {
-            lines.push(Line::styled(format!("Linked to Jira {k} (not in local mirror)"), dim));
-        }
-        (None, _) => {
-            lines.push(Line::styled("Not linked to any Jira issue (invisible to Jira DORA metrics).", Style::new().fg(Color::Red)));
+    if todos.is_empty() {
+        lines.push(Line::styled("Not linked to any Jira issue (invisible to Jira DORA metrics).", Style::new().fg(Color::Red)));
+    } else {
+        lines.push(section(if todos.len() == 1 { "Linked Jira issue" } else { "Linked Jira issues" }));
+        for (k, todo) in todos {
+            match todo {
+                Some(t) => {
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("{k}  "), Style::new().fg(Color::Blue)),
+                        Span::raw(t.jira_status.clone().unwrap_or_default()),
+                    ]));
+                    lines.extend(wrap(&t.title, width.max(20)).into_iter().map(Line::raw));
+                }
+                None => {
+                    lines.push(Line::styled(format!("{k} (not in local mirror)"), dim));
+                }
+            }
         }
     }
     lines.push(Line::raw(""));

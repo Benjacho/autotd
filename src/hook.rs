@@ -15,7 +15,12 @@ pub fn settings_path() -> PathBuf {
 /// The command the hook runs: this very binary, wherever it is installed.
 pub fn command() -> Result<String> {
     let exe = std::env::current_exe()?;
-    Ok(format!("'{}' context {MARK}", exe.to_string_lossy().replace('\'', "'\\''")))
+    let path = if cfg!(windows) {
+        exe.to_string_lossy().replace('\\', "/")
+    } else {
+        exe.to_string_lossy().replace('\'', "'\\''")
+    };
+    Ok(format!("'{path}' context {MARK}"))
 }
 
 fn read(path: &Path) -> Result<Value> {

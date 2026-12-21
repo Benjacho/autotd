@@ -202,8 +202,11 @@ pub fn run(db: &Db, board_arg: Option<&str>, dry_run: bool) -> Result<()> {
             Err(e) => println!("  ! Could not run `claude mcp add`: {e}"),
         }
     }
-    if cfg!(target_os = "macos") && !focus::running() && ask_yes("Install macOS background watcher (`td watch`)?", true)? {
-        println!("  ✓ {}", focus::install()?);
+    if !focus::running() && ask_yes("Install background watcher (`td watch` at login)?", true)? {
+        match focus::install() {
+            Ok(msg) => println!("  ✓ {msg}"),
+            Err(e) => println!("  ! Could not install background watcher: {e:#}"),
+        }
     }
 
     // Initial sync

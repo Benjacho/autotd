@@ -253,8 +253,40 @@ pub struct PullRequest {
     pub additions: i64,
     pub deletions: i64,
     pub jira_key: Option<String>,
+    #[serde(default)]
+    pub jira_keys: Vec<String>,
     pub linked_manually: bool,
     pub synced_at: String,
+}
+
+impl PullRequest {
+    /// All distinct uppercase Jira keys linked to this PR (preserving order).
+    pub fn all_jira_keys(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for k in &self.jira_keys {
+            let up = k.trim().to_uppercase();
+            if !up.is_empty() && !out.contains(&up) {
+                out.push(up);
+            }
+        }
+        if let Some(k) = &self.jira_key {
+            let up = k.trim().to_uppercase();
+            if !up.is_empty() && !out.contains(&up) {
+                out.push(up);
+            }
+        }
+        out
+    }
+
+    pub fn is_linked_to(&self, key: &str) -> bool {
+        let up = key.trim().to_uppercase();
+        self.all_jira_keys().iter().any(|k| k == &up)
+    }
+
+    pub fn jira_keys_label(&self) -> Option<String> {
+        let keys = self.all_jira_keys();
+        if keys.is_empty() { None } else { Some(keys.join(", ")) }
+    }
 }
 
 pub struct Db {
@@ -459,6 +491,13 @@ impl Db {
                synced_at TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS pr_updated ON pull_request(updated_at);
              CREATE INDEX IF NOT EXISTS pr_jira ON pull_request(jira_key);
+             CREATE TABLE IF NOT EXISTS pr_jira_link(
+               pr_url TEXT NOT NULL,
+               jira_key TEXT NOT NULL COLLATE NOCASE,
+               linked_manually INTEGER NOT NULL DEFAULT 0,
+               linked_at TEXT NOT NULL,
+               PRIMARY KEY(pr_url, jira_key));
+             CREATE INDEX IF NOT EXISTS pr_jira_link_key ON pr_jira_link(jira_key);
              CREATE TABLE IF NOT EXISTS dora_notified(
                alert_key TEXT NOT NULL,
                day TEXT NOT NULL,
@@ -520,6 +559,14 @@ impl Db {
         if !has_pr_body {
             conn.execute("ALTER TABLE pull_request ADD COLUMN body TEXT NOT NULL DEFAULT ''", [])?;
         }
+        // Backfill legacy single-key pull_request.jira_key links into the N:N pr_jira_link table
+        conn.execute(
+            "INSERT OR IGNORE INTO pr_jira_link(pr_url, jira_key, linked_manually, linked_at)
+             SELECT url, UPPER(jira_key), linked_manually, synced_at
+             FROM pull_request
+             WHERE jira_key IS NOT NULL AND TRIM(jira_key) != ''",
+            [],
+        )?;
         Ok(Db { conn })
     }
 
@@ -1145,16 +1192,35 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Insert or update a GitHub pull request. Preserves a manually linked `jira_key` when the PR itself has none.
+    /// Insert or update a GitHub pull request with N:N Jira links.
+    /// Preserves all manually linked Jira keys across re-syncs while merging newly extracted keys.
     pub fn upsert_pr(&self, pr: &PullRequest) -> Result<bool> {
-        let prev: Option<(Option<String>, bool)> = self
+        let existed: bool = self
             .conn
-            .query_row("SELECT jira_key, linked_manually FROM pull_request WHERE url=?1", [&pr.url], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        let (jira_key, manual) = match &prev {
-            Some((Some(old_key), true)) if pr.jira_key.is_none() => (Some(old_key.clone()), true),
-            _ => (pr.jira_key.clone(), pr.linked_manually),
+            .query_row("SELECT 1 FROM pull_request WHERE url=?1", [&pr.url], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        let manual_keys: Vec<String> = {
+            let mut st = self
+                .conn
+                .prepare("SELECT jira_key FROM pr_jira_link WHERE pr_url=?1 AND linked_manually=1 ORDER BY linked_at ASC")?;
+            let rows = st.query_map([&pr.url], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
+        let mut combined: Vec<String> = Vec::new();
+        for k in pr.all_jira_keys() {
+            if !combined.contains(&k) {
+                combined.push(k);
+            }
+        }
+        for k in &manual_keys {
+            let up = k.trim().to_uppercase();
+            if !up.is_empty() && !combined.contains(&up) {
+                combined.push(up);
+            }
+        }
+        let primary_key = combined.first().cloned();
+        let has_manual = pr.linked_manually || !manual_keys.is_empty();
         let n = now();
         self.conn.execute(
             "INSERT INTO pull_request(url,repo,repo_full,number,title,state,is_draft,branch,body,created_at,updated_at,merged_at,first_commit_at,review_decision,review_count,additions,deletions,jira_key,linked_manually,synced_at)
@@ -1182,12 +1248,55 @@ impl Db {
                 pr.review_count,
                 pr.additions,
                 pr.deletions,
-                jira_key,
-                manual,
+                primary_key,
+                has_manual,
                 n
             ],
         )?;
-        Ok(prev.is_none())
+        // Refresh auto-extracted links while keeping manually added links intact
+        self.conn.execute("DELETE FROM pr_jira_link WHERE pr_url=?1 AND linked_manually=0", [&pr.url])?;
+        for k in pr.all_jira_keys() {
+            self.conn.execute(
+                "INSERT INTO pr_jira_link(pr_url, jira_key, linked_manually, linked_at)
+                 VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(pr_url, jira_key) DO UPDATE SET linked_manually=MAX(linked_manually, ?3)",
+                params![pr.url, k, pr.linked_manually, n],
+            )?;
+        }
+        Ok(!existed)
+    }
+
+    fn attach_jira_keys(&self, mut prs: Vec<PullRequest>) -> Result<Vec<PullRequest>> {
+        if prs.is_empty() {
+            return Ok(prs);
+        }
+        let mut by_url: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        let mut st = self
+            .conn
+            .prepare("SELECT pr_url, jira_key FROM pr_jira_link ORDER BY linked_at ASC, jira_key ASC")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (url, key) = row?;
+            let up = key.trim().to_uppercase();
+            if !up.is_empty() {
+                let entry = by_url.entry(url).or_default();
+                if !entry.contains(&up) {
+                    entry.push(up);
+                }
+            }
+        }
+        for pr in &mut prs {
+            let mut keys = by_url.remove(&pr.url).unwrap_or_default();
+            if let Some(k) = &pr.jira_key {
+                let up = k.trim().to_uppercase();
+                if !up.is_empty() && !keys.contains(&up) {
+                    keys.push(up);
+                }
+            }
+            pr.jira_key = keys.first().cloned();
+            pr.jira_keys = keys;
+        }
+        Ok(prs)
     }
 
     /// Tracked pull requests, newest updated first. Filters are optional.
@@ -1198,16 +1307,21 @@ impl Db {
              ORDER BY state!='OPEN', updated_at DESC LIMIT ?3"
         ))?;
         let rows = st.query_map(params![state, repo, limit as i64], row_to_pr)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let prs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        self.attach_jira_keys(prs)
     }
 
-    /// Pull requests linked to a Jira key.
+    /// Pull requests linked to a Jira key (via N:N `pr_jira_link` or legacy `jira_key`).
     pub fn prs_for_jira(&self, jira_key: &str) -> Result<Vec<PullRequest>> {
         let mut st = self.conn.prepare(&format!(
-            "SELECT {PR_COLS} FROM pull_request WHERE jira_key=?1 COLLATE NOCASE ORDER BY state!='OPEN', updated_at DESC"
+            "SELECT DISTINCT {PR_COLS_QUAL} FROM pull_request p
+             LEFT JOIN pr_jira_link l ON l.pr_url = p.url
+             WHERE l.jira_key=?1 COLLATE NOCASE OR p.jira_key=?1 COLLATE NOCASE
+             ORDER BY p.state!='OPEN', p.updated_at DESC"
         ))?;
         let rows = st.query_map([jira_key], row_to_pr)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let prs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        self.attach_jira_keys(prs)
     }
 
     /// Resolve a PR by full URL, `repo#123`, `#123`, or `123`.
@@ -1218,7 +1332,7 @@ impl Db {
             .query_row(&format!("SELECT {PR_COLS} FROM pull_request WHERE url=?1"), [r], row_to_pr)
             .optional()?
         {
-            return Ok(pr);
+            return Ok(self.attach_jira_keys(vec![pr])?.into_iter().next().unwrap());
         }
         if let Some((repo, num)) = r.split_once('#')
             && !repo.is_empty()
@@ -1232,13 +1346,13 @@ impl Db {
                 )
                 .optional()?
             {
-                return Ok(pr);
+                return Ok(self.attach_jira_keys(vec![pr])?.into_iter().next().unwrap());
             }
         if let Ok(n) = r.trim_start_matches('#').parse::<i64>() {
             let mut st = self.conn.prepare(&format!("SELECT {PR_COLS} FROM pull_request WHERE number=?1 ORDER BY updated_at DESC"))?;
             let found: Vec<PullRequest> = st.query_map([n], row_to_pr)?.collect::<rusqlite::Result<Vec<_>>>()?;
             if found.len() == 1 {
-                return Ok(found.into_iter().next().unwrap());
+                return Ok(self.attach_jira_keys(found)?.into_iter().next().unwrap());
             } else if found.len() > 1 {
                 let names: Vec<String> = found.iter().map(|p| format!("{}#{}", p.repo, p.number)).collect();
                 bail!("PR #{n} matches multiple repositories ({}); pass repo#{n} or the URL", names.join(", "));
@@ -1247,21 +1361,79 @@ impl Db {
         bail!("no tracked PR matching '{reference}' (run `td sync` first)")
     }
 
-    /// Manually link (or unlink with None) a PR to a Jira key.
+    /// Manually add one or more Jira keys (comma-separated) to a PR (N:N), or clear all links with None.
     pub fn link_pr_jira(&self, url: &str, jira_key: Option<&str>) -> Result<PullRequest> {
-        let key = clean(jira_key).map(|k| k.to_uppercase());
+        let n = now();
+        match clean(jira_key) {
+            Some(raw) => {
+                let keys: Vec<String> = raw
+                    .split([',', ' '])
+                    .map(|s| s.trim().to_uppercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                for k in &keys {
+                    self.conn.execute(
+                        "INSERT INTO pr_jira_link(pr_url, jira_key, linked_manually, linked_at)
+                         VALUES(?1, ?2, 1, ?3)
+                         ON CONFLICT(pr_url, jira_key) DO UPDATE SET linked_manually=1",
+                        params![url, k, n],
+                    )?;
+                }
+                if let Some(first) = keys.first() {
+                    self.conn.execute(
+                        "UPDATE pull_request SET jira_key=COALESCE(jira_key, ?1), linked_manually=1, synced_at=?2 WHERE url=?3",
+                        params![first, n, url],
+                    )?;
+                }
+            }
+            None => {
+                self.conn.execute("DELETE FROM pr_jira_link WHERE pr_url=?1", [url])?;
+                self.conn.execute(
+                    "UPDATE pull_request SET jira_key=NULL, linked_manually=0, synced_at=?1 WHERE url=?2",
+                    params![n, url],
+                )?;
+            }
+        }
+        self.resolve_pr(url)
+    }
+
+    /// Remove a single Jira key link from a PR while preserving any other linked keys.
+    #[allow(dead_code)]
+    pub fn unlink_pr_jira(&self, url: &str, jira_key: &str) -> Result<PullRequest> {
+        let key = jira_key.trim().to_uppercase();
         self.conn.execute(
-            "UPDATE pull_request SET jira_key=?1, linked_manually=?2, synced_at=?3 WHERE url=?4",
-            params![key, key.is_some(), now(), url],
+            "DELETE FROM pr_jira_link WHERE pr_url=?1 AND jira_key=?2 COLLATE NOCASE",
+            params![url, key],
+        )?;
+        let next_primary: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT jira_key FROM pr_jira_link WHERE pr_url=?1 ORDER BY linked_at ASC LIMIT 1",
+                [url],
+                |r| r.get(0),
+            )
+            .optional()?;
+        self.conn.execute(
+            "UPDATE pull_request SET jira_key=?1, synced_at=?2 WHERE url=?3",
+            params![next_primary, now(), url],
         )?;
         self.resolve_pr(url)
     }
 
     pub fn update_pr_title(&self, url: &str, title: &str, jira_key: Option<&str>) -> Result<()> {
+        let n = now();
         let key = clean(jira_key).map(|k| k.to_uppercase());
+        if let Some(k) = &key {
+            self.conn.execute(
+                "INSERT INTO pr_jira_link(pr_url, jira_key, linked_manually, linked_at)
+                 VALUES(?1, ?2, 1, ?3)
+                 ON CONFLICT(pr_url, jira_key) DO UPDATE SET linked_manually=1",
+                params![url, k, n],
+            )?;
+        }
         self.conn.execute(
-            "UPDATE pull_request SET title=?1, jira_key=COALESCE(?2, jira_key), linked_manually=CASE WHEN ?2 IS NOT NULL THEN 1 ELSE linked_manually END, synced_at=?3 WHERE url=?4",
-            params![title, key, now(), url],
+            "UPDATE pull_request SET title=?1, jira_key=COALESCE(jira_key, ?2), linked_manually=CASE WHEN ?2 IS NOT NULL THEN 1 ELSE linked_manually END, synced_at=?3 WHERE url=?4",
+            params![title, key, n, url],
         )?;
         Ok(())
     }
@@ -1315,21 +1487,33 @@ impl Db {
         Ok(())
     }
 
-    pub fn dora_branch_jira_key(&self, repo: &str, branch: &str) -> Result<Option<String>> {
-        Ok(self
+    pub fn dora_branch_jira_keys(&self, repo: &str, branch: &str) -> Result<Vec<String>> {
+        let raw: Option<String> = self
             .conn
             .query_row(
                 "SELECT jira_key FROM dora_branch_jira WHERE repo=?1 COLLATE NOCASE AND branch=?2 COLLATE NOCASE",
                 params![repo, branch],
                 |r| r.get(0),
             )
-            .optional()?)
+            .optional()?;
+        Ok(raw
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect())
     }
 
     pub fn dora_record_branch_jira(&self, repo: &str, branch: &str, jira_key: &str) -> Result<()> {
+        let mut keys = self.dora_branch_jira_keys(repo, branch)?;
+        let up = jira_key.trim().to_uppercase();
+        if !up.is_empty() && !keys.contains(&up) {
+            keys.push(up);
+        }
+        let joined = keys.join(",");
         self.conn.execute(
             "INSERT OR REPLACE INTO dora_branch_jira(repo, branch, jira_key, created_at) VALUES(?1, ?2, ?3, ?4)",
-            params![repo, branch, jira_key, now()],
+            params![repo, branch, joined, now()],
         )?;
         Ok(())
     }
@@ -1342,8 +1526,11 @@ fn clean(s: Option<&str>) -> Option<String> {
 const SESSION_COLS: &str = "id,source,cwd,repo,branch,started_at,last_at,todo_id,project,title,intent,done,decisions,open,updated_at,findings";
 const REPO_COLS: &str = "name,path,project,summary,shipped,in_flight,open,facts,last_at,digested_at,updated_at,remote_url";
 const PR_COLS: &str = "url,repo,repo_full,number,title,state,is_draft,branch,body,created_at,updated_at,merged_at,first_commit_at,review_decision,review_count,additions,deletions,jira_key,linked_manually,synced_at";
+const PR_COLS_QUAL: &str = "p.url,p.repo,p.repo_full,p.number,p.title,p.state,p.is_draft,p.branch,p.body,p.created_at,p.updated_at,p.merged_at,p.first_commit_at,p.review_decision,p.review_count,p.additions,p.deletions,p.jira_key,p.linked_manually,p.synced_at";
 
 fn row_to_pr(r: &Row) -> rusqlite::Result<PullRequest> {
+    let jira_key: Option<String> = r.get(17)?;
+    let jira_keys = jira_key.iter().cloned().collect();
     Ok(PullRequest {
         url: r.get(0)?,
         repo: r.get(1)?,
@@ -1362,7 +1549,8 @@ fn row_to_pr(r: &Row) -> rusqlite::Result<PullRequest> {
         review_count: r.get(14)?,
         additions: r.get(15)?,
         deletions: r.get(16)?,
-        jira_key: r.get(17)?,
+        jira_key,
+        jira_keys,
         linked_manually: r.get(18)?,
         synced_at: r.get(19)?,
     })

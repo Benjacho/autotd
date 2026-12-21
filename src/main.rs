@@ -746,7 +746,14 @@ fn main() -> Result<()> {
                                 d.project.as_deref().unwrap_or("?"),
                                 d.parent_epic.as_deref().map(|e| format!(" (parent {e})")).unwrap_or_default()
                             ),
-                            dora::TriageAction::Link => format!("LINK -> {}", d.jira_key.as_deref().unwrap_or("?")),
+                            dora::TriageAction::Link => {
+                                let keys = if d.jira_keys.is_empty() {
+                                    d.jira_key.clone().unwrap_or_else(|| "?".into())
+                                } else {
+                                    d.jira_keys.join(", ")
+                                };
+                                format!("LINK -> {keys}")
+                            }
                             dora::TriageAction::Skip => "SKIP".into(),
                         };
                         println!("[{act}]  {}", d.target);
@@ -840,7 +847,7 @@ fn main() -> Result<()> {
                 } else {
                     for p in &prs {
                         let st = if p.state == "OPEN" && p.is_draft { "DRAFT" } else { p.state.as_str() };
-                        let jira = p.jira_key.as_deref().unwrap_or("UNLINKED");
+                        let jira = p.jira_keys_label().unwrap_or_else(|| "UNLINKED".into());
                         let review = p.review_decision.as_deref().unwrap_or(if p.review_count > 0 { "REVIEWED" } else { "-" });
                         println!(
                             "[{:<6}] {:<10} {}#{}  +{} -{}  [{}]  {}",

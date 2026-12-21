@@ -15,7 +15,7 @@ When you ship fast across Claude Code, T3 Code, and multiple repositories, two t
 
 - **Automatic memory across agents and repos** — Silently digests your Claude Code, T3 Code, and Antigravity sessions alongside your git commits, unmerged branches, and working trees. Every new session starts with fresh context automatically, and past decisions stay searchable from the terminal or MCP.
 - **Jira & DORA hygiene without living in Jira** — Tracks your open and merged GitHub PRs, correlates them to Jira issues, and flags real DORA drift: unlinked PRs, merged PRs whose ticket is still open, stale `In Progress` WIP, and PRs waiting on review.
-- **Approve-to-fix or full autopilot** — Start safe with one-keystroke previews built from live Jira workflow transitions (supporting multi-step boards and never skipping `In Progress` before `Done`). When ready, turn on opt-in AI triage to group related PRs across repos under one Jira ticket (many PRs → 1 ticket), create clean tickets for genuinely new work, and skip noise like Dependabot bumps.
+- **Approve-to-fix or full autopilot** — Start safe with one-keystroke previews built from live Jira workflow transitions (supporting multi-step boards and never skipping `In Progress` before `Done`). When ready, turn on opt-in AI triage to link PRs and Jira tickets many-to-many (grouping related PRs across repos under one ticket, or linking one PR to multiple tickets), create clean tickets for genuinely new work, and skip noise like Dependabot bumps.
 - **Side-project safe** — Scoped to your work GitHub organization(s) so personal repos and local scratch branches never leak into company Jira.
 - **Daily brief & return notes** — Generates a concise, one-screen morning brief and "while you were away" summaries from real git and session activity — grounded in commits, not guesses.
 - **Local-first** — Single SQLite database on your machine. No SaaS account, no cloud sync required.
@@ -32,7 +32,7 @@ td init
 That's it. `td init` handles everything interactively in ~60 seconds:
 - Connects to Jira Cloud and **auto-discovers your board** from a pasted board URL (project key, board labels, issue type, required custom fields, and open epics).
 - Scopes GitHub PR tracking to your work org(s) and starts from a clean baseline so old PRs don't flood your alerts.
-- Registers the Claude Code MCP server, installs the session-start context hook, starts the macOS background watcher, and runs your first sync.
+- Registers the Claude Code MCP server, installs the session-start context hook, optionally sets up the background watcher, and runs your first sync.
 
 Then open the UI:
 
@@ -88,7 +88,7 @@ How `pushed_branch` works:
 - **Rust** (`cargo`) to build and install.
 - **GitHub CLI** (`gh`, authenticated) for PR tracking and `[KEY]` title tagging.
 - **Claude CLI** (`claude`, optional) for AI session memory, daily briefs, and Jira triage. Task management, Jira sync, PR linking, and DORA alerts work without it.
-- **OS:** CLI, TUI, MCP server, Jira, and GitHub DORA run on **macOS and Linux**. The background watcher (`td watch --install`) and desktop notifications are macOS-only.
+- **OS:** **macOS, Linux, and Windows.** The background watcher (`td watch --install`) uses LaunchAgent on macOS, a `systemd --user` service on Linux, and Task Scheduler on Windows.
 
 ## License
 
