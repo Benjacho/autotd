@@ -6,13 +6,14 @@ use crate::db::{today, Brief, BriefEntry, Commit, Db, Focus, LogEntry, Project, 
 use crate::{dora, jira, memory};
 use anyhow::Result;
 use chrono::{DateTime, Local, NaiveDate};
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ME: &str = "me";
 const DIM: Color = Color::DarkGray;
@@ -103,6 +104,20 @@ enum Detail {
     Repo(RepoState, Vec<Commit>),
 }
 
+/// Clickable/scrollable regions recorded on each draw so mouse hit-testing stays exact.
+#[derive(Default, Clone)]
+struct LayoutHit {
+    tabs_y: u16,
+    tabs: Vec<(u16, u16, usize)>,
+    list_inner: Rect,
+    detail_area: Rect,
+    brief_area: Rect,
+}
+
+fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
+    col >= r.x && col < r.x.saturating_add(r.width) && row >= r.y && row < r.y.saturating_add(r.height)
+}
+
 struct App {
     db: Db,
     tab: usize,
@@ -130,6 +145,8 @@ struct App {
     show_meta: bool,
     mode: Mode,
     message: String,
+    hit: LayoutHit,
+    last_click: Option<(usize, Instant)>,
 }
 
 fn project_label(p: &Option<String>) -> String {
@@ -572,6 +589,150 @@ impl App {
     }
 
     /// Returns false to quit.
+    fn open_fix_preview(&mut self) {
+        match &self.detail {
+            Detail::Alert(a, _, _) if a.fixable => {
+                if a.kind == dora::AlertKind::UnlinkedPr && a.jira_key.is_none() && a.suggested_jira_key.is_none() {
+                    self.mode = Mode::Input(Input::LinkJiraKey, String::new());
+                } else {
+                    match dora::plan_fix(&self.db, a, None, true) {
+                        Ok(plan) => self.mode = Mode::ConfirmFix(plan),
+                        Err(e) => self.message = format!("Fix preview failed: {e:#}"),
+                    }
+                }
+            }
+            Detail::Pr(p, _) => {
+                let prefill = p.jira_key.clone().unwrap_or_default();
+                self.mode = Mode::Input(Input::LinkJiraKey, prefill);
+            }
+            Detail::Todo(t, _, _, prs) if t.jira_key.is_some() => {
+                let key = t.jira_key.as_deref().unwrap();
+                let has_open = prs.iter().any(|p| p.state == "OPEN");
+                let stage = if (!has_open && prs.iter().any(|p| p.state == "MERGED")) || t.status == "done" {
+                    Some(jira::Stage::Done)
+                } else if prs.iter().any(|p| p.state == "OPEN" && !p.is_draft) {
+                    Some(jira::Stage::Review)
+                } else {
+                    Some(jira::Stage::Start)
+                };
+                let pr_url = prs.first().map(|p| p.url.as_str());
+                match dora::plan_direct_fix(&self.db, key, pr_url, stage, None, true, None) {
+                    Ok(plan) => self.mode = Mode::ConfirmFix(plan),
+                    Err(e) => self.message = format!("Fix preview failed: {e:#}"),
+                }
+            }
+            _ => self.message = "Select a DORA alert, PR, or Jira issue to fix".into(),
+        }
+    }
+
+    /// Handle a mouse click or scroll event. Returns true when state changed and needs a redraw.
+    fn mouse(&mut self, m: MouseEvent) -> bool {
+        let (col, row) = (m.column, m.row);
+        match &mut self.mode {
+            Mode::Help => {
+                if matches!(m.kind, MouseEventKind::Down(_)) {
+                    self.mode = Mode::Normal;
+                    return true;
+                }
+                return false;
+            }
+            Mode::BriefHistory(sel) => match m.kind {
+                MouseEventKind::ScrollUp => {
+                    *sel = sel.saturating_sub(1);
+                    return true;
+                }
+                MouseEventKind::ScrollDown => {
+                    if !self.brief_index.is_empty() {
+                        *sel = (*sel + 1).min(self.brief_index.len() - 1);
+                    }
+                    return true;
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    self.mode = Mode::Normal;
+                    return true;
+                }
+                _ => return false,
+            },
+            Mode::ConfirmDelete | Mode::ConfirmFix(_) | Mode::Input(..) => {
+                if matches!(m.kind, MouseEventKind::Down(MouseButton::Right)) {
+                    self.mode = Mode::Normal;
+                    return true;
+                }
+                return false;
+            }
+            Mode::Normal => {}
+        }
+
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.message.clear();
+                // 1. Click a tab on the top bar
+                if row == self.hit.tabs_y {
+                    for &(x0, x1, idx) in &self.hit.tabs {
+                        if col >= x0 && col < x1 {
+                            if idx != self.tab {
+                                self.set_tab(idx);
+                            }
+                            return true;
+                        }
+                    }
+                }
+                // 2. Click a row in the list (double-click opens/previews safe action)
+                if self.tab() != Tab::Brief && rect_contains(self.hit.list_inner, col, row) {
+                    let idx = self.state.offset() + (row - self.hit.list_inner.y) as usize;
+                    if self.selectable(idx) {
+                        let now = Instant::now();
+                        let is_double = self
+                            .last_click
+                            .is_some_and(|(prev, t)| prev == idx && now.duration_since(t) <= Duration::from_millis(450));
+                        self.last_click = Some((idx, now));
+                        if idx != self.sel {
+                            self.sel = idx;
+                            self.detail_scroll = 0;
+                        } else if is_double {
+                            self.last_click = None;
+                            match &self.detail {
+                                Detail::Project(p, _) => {
+                                    self.project = Some(p.name.clone().unwrap_or_else(|| "(none)".into()));
+                                    self.set_tab(2);
+                                }
+                                Detail::Alert(..) | Detail::Pr(..) => self.open_fix_preview(),
+                                Detail::Todo(t, ..) if t.jira_url.is_some() => {
+                                    let url = t.jira_url.clone().unwrap();
+                                    self.message = open_url(&url).map(|_| format!("Opened {url}")).unwrap_or_else(|e| format!("Error: {e:#}"));
+                                }
+                                _ => {}
+                            }
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+            MouseEventKind::ScrollUp => {
+                if self.tab() == Tab::Brief {
+                    self.brief_scroll = self.brief_scroll.saturating_sub(3);
+                } else if rect_contains(self.hit.detail_area, col, row) {
+                    self.detail_scroll = self.detail_scroll.saturating_sub(3);
+                } else {
+                    self.step(-1);
+                }
+                true
+            }
+            MouseEventKind::ScrollDown => {
+                if self.tab() == Tab::Brief {
+                    self.brief_scroll = self.brief_scroll.saturating_add(3);
+                } else if rect_contains(self.hit.detail_area, col, row) {
+                    self.detail_scroll = self.detail_scroll.saturating_add(3);
+                } else {
+                    self.step(1);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn key(&mut self, k: KeyEvent) -> bool {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match std::mem::replace(&mut self.mode, Mode::Normal) {
@@ -740,39 +901,7 @@ impl App {
                     }
                     KeyCode::Char('D') if has_todo => self.mode = Mode::ConfirmDelete,
                     KeyCode::Char('f') => {
-                        match &self.detail {
-                            Detail::Alert(a, _, _) if a.fixable => {
-                                if a.kind == dora::AlertKind::UnlinkedPr && a.jira_key.is_none() && a.suggested_jira_key.is_none() {
-                                    self.mode = Mode::Input(Input::LinkJiraKey, String::new());
-                                } else {
-                                    match dora::plan_fix(&self.db, a, None, true) {
-                                        Ok(plan) => self.mode = Mode::ConfirmFix(plan),
-                                        Err(e) => self.message = format!("Fix preview failed: {e:#}"),
-                                    }
-                                }
-                            }
-                            Detail::Pr(p, _) => {
-                                let prefill = p.jira_key.clone().unwrap_or_default();
-                                self.mode = Mode::Input(Input::LinkJiraKey, prefill);
-                            }
-                            Detail::Todo(t, _, _, prs) if t.jira_key.is_some() => {
-                                let key = t.jira_key.as_deref().unwrap();
-                                let has_open = prs.iter().any(|p| p.state == "OPEN");
-                                let stage = if (!has_open && prs.iter().any(|p| p.state == "MERGED")) || t.status == "done" {
-                                    Some(jira::Stage::Done)
-                                } else if prs.iter().any(|p| p.state == "OPEN" && !p.is_draft) {
-                                    Some(jira::Stage::Review)
-                                } else {
-                                    Some(jira::Stage::Start)
-                                };
-                                let pr_url = prs.first().map(|p| p.url.as_str());
-                                match dora::plan_direct_fix(&self.db, key, pr_url, stage, None, true, None) {
-                                    Ok(plan) => self.mode = Mode::ConfirmFix(plan),
-                                    Err(e) => self.message = format!("Fix preview failed: {e:#}"),
-                                }
-                            }
-                            _ => self.message = "Select a DORA alert, PR, or Jira issue to fix".into(),
-                        }
+                        self.open_fix_preview();
                     }
                     KeyCode::Char('L') if matches!(self.detail, Detail::Alert(..) | Detail::Pr(..)) => {
                         let prefill = match &self.detail {
@@ -1451,6 +1580,8 @@ fn help() -> Vec<Line<'static>> {
         section("Look around"),
         k("↑ ↓  j k", "move"),
         k("← →  tab  1-8", "switch view"),
+        k("mouse click", "switch tabs, select row (double-click to open/fix)"),
+        k("mouse scroll", "scroll list, detail pane, or brief"),
         k("R", "in Memory: read new session and repository activity now"),
         k("[  ]", "in Brief: previous / next day"),
         k("R", "in Brief: write a fresh brief for today now"),
@@ -1493,7 +1624,10 @@ fn draw(f: &mut Frame, app: &mut App) {
         Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(body)
     };
 
-    // tabs, with live counts on the ones worth watching
+    // tabs, with live counts on the ones worth watching (and record hit regions for mouse clicks)
+    app.hit.tabs.clear();
+    app.hit.tabs_y = top.y;
+    let mut cursor_x = top.x + 1;
     let mut spans = vec![Span::raw(" ")];
     for (i, (_, name)) in TABS.iter().enumerate() {
         let label = match i {
@@ -1502,6 +1636,9 @@ fn draw(f: &mut Frame, app: &mut App) {
             3 => format!(" {name} {} ", app.counts[2]),
             _ => format!(" {name} "),
         };
+        let w = label.chars().count() as u16;
+        app.hit.tabs.push((cursor_x, cursor_x.saturating_add(w), i));
+        cursor_x = cursor_x.saturating_add(w + 1);
         spans.push(if i == app.tab {
             Span::styled(label, Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD))
         } else {
@@ -1526,11 +1663,17 @@ fn draw(f: &mut Frame, app: &mut App) {
     f.render_widget(Paragraph::new(Line::from(right)), right_area);
 
     if tab == Tab::Brief {
+        app.hit.brief_area = body;
+        app.hit.list_inner = Rect::default();
+        app.hit.detail_area = Rect::default();
         draw_brief(f, app, body);
     } else {
     // list
     let block = Block::bordered().border_style(Style::new().fg(DIM)).padding(Padding::horizontal(1));
-    let inner_w = block.inner(list_area).width as usize;
+    app.hit.list_inner = block.inner(list_area);
+    app.hit.detail_area = detail_area;
+    app.hit.brief_area = Rect::default();
+    let inner_w = app.hit.list_inner.width as usize;
     let items: Vec<ListItem> = app.rows.iter().map(|r| list_row(r, tab, &day, inner_w.saturating_sub(2))).collect();
     let empty = items.is_empty();
     let first = app.nearest(0);
@@ -1711,14 +1854,41 @@ fn draw(f: &mut Frame, app: &mut App) {
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
+    let mut needs_refresh = true;
     loop {
-        app.reload()?; // also picks up changes made through the CLI or MCP
-        terminal.draw(|f| draw(f, app))?;
-        if event::poll(Duration::from_secs(2))?
-            && let Event::Key(k) = event::read()?
-                && k.kind == KeyEventKind::Press && !app.key(k) {
-                    return Ok(());
+        if needs_refresh {
+            app.reload()?; // also picks up changes made through the CLI or MCP
+            terminal.draw(|f| draw(f, app))?;
+            needs_refresh = false;
+        }
+        if event::poll(Duration::from_secs(2))? {
+            match event::read()? {
+                Event::Key(k) if k.kind == KeyEventKind::Press => {
+                    if !app.key(k) {
+                        return Ok(());
+                    }
+                    needs_refresh = true;
                 }
+                Event::Mouse(m) => {
+                    if app.mouse(m) {
+                        needs_refresh = true;
+                    }
+                }
+                Event::Resize(..) => {
+                    needs_refresh = true;
+                }
+                _ => {}
+            }
+        } else {
+            needs_refresh = true;
+        }
+    }
+}
+
+struct MouseGuard;
+impl Drop for MouseGuard {
+    fn drop(&mut self) {
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
     }
 }
 
@@ -1748,9 +1918,105 @@ pub fn start(db: Db) -> Result<()> {
         show_meta: false,
         mode: Mode::Normal,
         message: String::new(),
+        hit: LayoutHit::default(),
+        last_click: None,
     };
     let mut terminal = ratatui::init();
+    let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    let _mouse = MouseGuard;
     let result = run(&mut terminal, &mut app);
+    drop(_mouse);
     ratatui::restore();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app(tag: &str) -> (App, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("td-test-{}-tui-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open_at(&dir).unwrap();
+        let app = App {
+            db,
+            tab: 2,
+            rows: vec![],
+            sel: 0,
+            state: ListState::default(),
+            detail: Detail::None,
+            detail_scroll: 0,
+            search: String::new(),
+            project: None,
+            counts: [0; 3],
+            dora_alerts: vec![],
+            dora_high: 0,
+            brief: None,
+            recap: None,
+            focus: vec![],
+            brief_day: String::new(),
+            brief_days: vec![],
+            brief_index: vec![],
+            brief_versions: vec![],
+            brief_version: 0,
+            brief_scroll: 0,
+            show_meta: false,
+            mode: Mode::Normal,
+            message: String::new(),
+            hit: LayoutHit::default(),
+            last_click: None,
+        };
+        (app, dir)
+    }
+
+    fn mouse_ev(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }
+    }
+
+    #[test]
+    fn mouse_clicks_tabs_rows_and_scrolls_panes() {
+        let (mut app, dir) = test_app("mouse");
+        app.db.add("First task", "", Some("alpha"), false, "me").unwrap();
+        app.db.add("Second task", "", Some("alpha"), false, "me").unwrap();
+        app.reload().unwrap();
+        app.hit = LayoutHit {
+            tabs_y: 0,
+            tabs: vec![(1, 8, 0), (9, 18, 1), (19, 28, 2), (29, 38, 3)],
+            list_inner: Rect::new(2, 3, 50, 20),
+            detail_area: Rect::new(54, 2, 46, 22),
+            brief_area: Rect::default(),
+        };
+
+        // Clicking a row selects it
+        let second_item_idx = app.rows.iter().rposition(|r| matches!(r, Row::Item(_))).unwrap();
+        assert!(app.mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), 5, 3 + second_item_idx as u16)));
+        assert_eq!(app.sel, second_item_idx);
+
+        // Scrolling inside the detail pane adjusts detail_scroll without changing selection
+        assert!(app.mouse(mouse_ev(MouseEventKind::ScrollDown, 60, 10)));
+        assert_eq!(app.detail_scroll, 3);
+        assert_eq!(app.sel, second_item_idx);
+        assert!(app.mouse(mouse_ev(MouseEventKind::ScrollUp, 60, 10)));
+        assert_eq!(app.detail_scroll, 0);
+
+        // Scrolling inside the list moves selection up
+        assert!(app.mouse(mouse_ev(MouseEventKind::ScrollUp, 10, 5)));
+        assert!(app.sel < second_item_idx);
+
+        // Clicking the Jira tab switches to tab 3
+        assert!(app.mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), 31, 0)));
+        assert_eq!(app.tab, 3);
+
+        // Clicking Brief tab and scrolling adjusts brief_scroll
+        assert!(app.mouse(mouse_ev(MouseEventKind::Down(MouseButton::Left), 3, 0)));
+        assert_eq!(app.tab, 0);
+        assert!(app.mouse(mouse_ev(MouseEventKind::ScrollDown, 20, 10)));
+        assert_eq!(app.brief_scroll, 3);
+
+        // Mouse movement is ignored (no wasted reload/redraw)
+        assert!(!app.mouse(mouse_ev(MouseEventKind::Moved, 20, 10)));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
