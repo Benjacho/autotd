@@ -24,10 +24,36 @@ When you ship fast across Claude Code, T3 Code, and multiple repositories, two t
 
 ## Quick start
 
+Works on **macOS, Linux, and Windows** (SQLite is bundled — no extra database libraries needed):
+
 ```bash
 cargo install --git https://github.com/Benjacho/autotd
 td init
 ```
+
+<details>
+<summary>Need Rust or GitHub CLI first? (macOS, Linux, Windows)</summary>
+
+**macOS**
+```bash
+brew install rustup gh && rustup-init -y && gh auth login
+```
+
+**Linux (Ubuntu / Debian)**
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+sudo apt-get update && sudo apt-get install -y build-essential gh && gh auth login
+```
+
+**Windows (PowerShell)**
+```powershell
+winget install Rustlang.Rustup GitHub.cli
+# Reopen PowerShell so `cargo` and `gh` are on PATH, then:
+gh auth login
+```
+*(If `rustup` prompts for C++ build tools on Windows, accept the default Visual Studio Build Tools option.)*
+
+</details>
 
 That's it. `td init` handles everything interactively in ~60 seconds:
 - Connects to Jira Cloud and **auto-discovers your board** from a pasted board URL (project key, board labels, issue type, required custom fields, and open epics).
@@ -55,7 +81,7 @@ td recall "auth timeout"    # search past session decisions, findings, and commi
 td brief                    # read today's brief (--refresh to rewrite, --open for browser view)
 ```
 
-In the **Jira** tab of `td`:
+In the **Jira** tab of `td` (keyboard and mouse supported — click tabs/rows, double-click to open or fix, scroll any pane):
 - `f` previews live Jira transitions and proposed actions — press `y` to apply.
 - `L` links an alert or PR to any Jira key.
 - `d` dismisses an alert; `o` opens the PR or ticket in your browser; `r` syncs Jira and GitHub.
