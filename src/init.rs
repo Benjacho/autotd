@@ -191,7 +191,16 @@ pub fn run(db: &Db, board_arg: Option<&str>, dry_run: bool) -> Result<()> {
     let hook_path = hook::settings_path();
     if !hook::installed_at(&hook_path) && ask_yes("Install Claude Code session-start hook (`td context` on startup)?", true)? {
         hook::install_at(&hook_path, &hook::command()?)?;
-        println!("  ✓ Installed Claude Code hook in {}", hook_path.display());
+        println!("  ✓ Installed Claude Code hook");
+    }
+    let has_claude = Command::new("claude").arg("--version").output().is_ok_and(|o| o.status.success());
+    if has_claude && ask_yes("Register `td` as a user-wide MCP server in Claude Code?", true)? {
+        let out = Command::new("claude").args(["mcp", "add", "td", "--scope", "user", "--", "td", "mcp"]).output();
+        match out {
+            Ok(o) if o.status.success() => println!("  ✓ Registered `td` MCP server in Claude Code"),
+            Ok(o) => println!("  ! Could not register MCP automatically: {}", String::from_utf8_lossy(&o.stderr).trim()),
+            Err(e) => println!("  ! Could not run `claude mcp add`: {e}"),
+        }
     }
     if cfg!(target_os = "macos") && !focus::running() && ask_yes("Install macOS background watcher (`td watch`)?", true)? {
         println!("  ✓ {}", focus::install()?);
@@ -213,9 +222,6 @@ pub fn run(db: &Db, board_arg: Option<&str>, dry_run: bool) -> Result<()> {
         }
     }
 
-    println!("\nAll set! Next steps:");
-    println!("  td                                          # open the terminal UI (press 4 for Jira + DORA)");
-    println!("  td dora                                     # check DORA alerts (`td dora --fix` to approve fixes)");
-    println!("  claude mcp add td --scope user -- td mcp    # give Claude Code access to td tools");
+    println!("\nAll set! Run `td` to open the terminal UI (press 4 for Jira + DORA).");
     Ok(())
 }

@@ -25,21 +25,19 @@ When you ship fast across Claude Code, T3 Code, and multiple repositories, two t
 ## Quick start
 
 ```bash
-git clone https://github.com/Benjacho/autotd.git
-cd autotd
-cargo install --path .
+cargo install --git https://github.com/Benjacho/autotd
 td init
 ```
 
-`td init` walks you through setup in about a minute:
-- Connects to Jira Cloud and **auto-discovers your board configuration** from a pasted board URL (project key, board filter labels, issue type, required custom fields, and active epics).
-- Scopes GitHub PR tracking to your work org(s) and sets a fresh baseline so historical PRs don't flood your alerts.
-- Optionally installs the Claude Code session-start hook and macOS background watcher.
+That's it. `td init` handles everything interactively in ~60 seconds:
+- Connects to Jira Cloud and **auto-discovers your board** from a pasted board URL (project key, board labels, issue type, required custom fields, and open epics).
+- Scopes GitHub PR tracking to your work org(s) and starts from a clean baseline so old PRs don't flood your alerts.
+- Registers the Claude Code MCP server, installs the session-start context hook, starts the macOS background watcher, and runs your first sync.
 
-To give Claude Code (or any MCP client) direct access to your tasks, memory, and DORA alerts:
+Then open the UI:
 
 ```bash
-claude mcp add td --scope user -- td mcp
+td
 ```
 
 ---
