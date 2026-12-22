@@ -45,6 +45,9 @@ pub struct Config {
     /// Defaults to false (open tickets only) so new work on another day gets its own ticket for DORA metrics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dora_triage_link_done: Option<bool>,
+    /// Claude CLI model alias or ID used for `td report` (default: "sonnet").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_model: Option<String>,
     pub dora_stale_wip_hours: Option<u64>,
     pub dora_pr_review_hours: Option<u64>,
     pub dora_max_wip: Option<usize>,
@@ -113,11 +116,14 @@ impl Config {
             "dora_triage_link_done" => {
                 c.dora_triage_link_done = v.map(|s| parse_bool(&s)).transpose()?;
             }
+            "report_model" => {
+                c.report_model = v;
+            }
             "dora_stale_wip_hours" => c.dora_stale_wip_hours = v.map(|s| s.parse()).transpose().context("must be an integer (hours)")?,
             "dora_pr_review_hours" => c.dora_pr_review_hours = v.map(|s| s.parse()).transpose().context("must be an integer (hours)")?,
             "dora_max_wip" => c.dora_max_wip = v.map(|s| s.parse()).transpose().context("must be an integer")?,
             "dora_max_pr_lines" => c.dora_max_pr_lines = v.map(|s| s.parse()).transpose().context("must be an integer (lines)")?,
-            other => bail!("unknown key '{other}' (jira_base_url, jira_email, jira_api_token, jira_jql, jira_default_project, jira_default_epic, jira_create_fields, repo_roots, memory_skip, dora_since, dora_orgs, dora_auto, dora_auto_trigger, dora_triage_lang, dora_triage_link_done, dora_stale_wip_hours, dora_pr_review_hours, dora_max_wip, dora_max_pr_lines)"),
+            other => bail!("unknown key '{other}' (jira_base_url, jira_email, jira_api_token, jira_jql, jira_default_project, jira_default_epic, jira_create_fields, repo_roots, memory_skip, dora_since, dora_orgs, dora_auto, dora_auto_trigger, dora_triage_lang, dora_triage_link_done, report_model, dora_stale_wip_hours, dora_pr_review_hours, dora_max_wip, dora_max_pr_lines)"),
         }
         std::fs::create_dir_all(data_dir())?;
         std::fs::write(&path, serde_json::to_string_pretty(&c)?)?;

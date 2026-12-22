@@ -17,6 +17,7 @@ When you ship fast across Claude Code, T3 Code, and multiple repositories, two t
 - **Jira & DORA hygiene without living in Jira** — Tracks your open and merged GitHub PRs, correlates them to Jira issues, and flags real DORA drift: unlinked PRs, merged PRs whose ticket is still open, stale `In Progress` WIP, and PRs waiting on review.
 - **Approve-to-fix or full autopilot** — Start safe with one-keystroke previews built from live Jira workflow transitions (supporting multi-step boards and never skipping `In Progress` before `Done`). When ready, turn on opt-in AI triage to link PRs and Jira tickets many-to-many (grouping related PRs across repos under one ticket, or linking one PR to multiple tickets), create clean tickets for genuinely new work, and skip noise like Dependabot bumps.
 - **Side-project safe** — Scoped to your work GitHub organization(s) so personal repos and local scratch branches never leak into company Jira.
+- **Team & product impact reports (`td report`)** — Generates copy-paste-ready daily standups and weekly impact digests grouped by delivered outcomes (not raw commits), backed by real merged PRs, Jira deliverables, and DORA flow metrics.
 - **Daily brief & return notes** — Generates a concise, one-screen morning brief and "while you were away" summaries from real git and session activity — grounded in commits, not guesses.
 - **Local-first** — Single SQLite database on your machine. No SaaS account, no cloud sync required.
 
@@ -76,6 +77,8 @@ td sync                     # refresh Jira issues and GitHub PRs
 td dora                     # see active DORA and Jira hygiene alerts
 td dora --fix               # interactive approve-to-fix (transitions, PR links, [KEY] tags)
 td dora --triage            # dry-run AI triage decisions without writing anything
+td report --standup --copy  # team/product standup copied to clipboard (uses Sonnet)
+td report --week --copy     # weekly impact & deliverables digest copied to clipboard
 td context                  # resume context for the current repository
 td recall "auth timeout"    # search past session decisions, findings, and commits
 td brief                    # read today's brief (--refresh to rewrite, --open for browser view)

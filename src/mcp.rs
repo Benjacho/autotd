@@ -2,7 +2,7 @@
 //! assistant can read and update the same list the terminal UI shows.
 
 use crate::db::{today, Db, JiraIssue, Todo, View};
-use crate::{dora, jira, memory, review};
+use crate::{dora, jira, memory, report, review};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -121,7 +121,14 @@ fn tools() -> Value {
               "comment": s("Optional short Jira comment to post"),
               "create_project": s("Create a new Jira ticket in this project key (e.g. PROJ) for `pr` instead of linking an existing key"),
               "create_summary": s("Optional summary when creating a new Jira ticket (defaults to PR title)"),
-              "create_type": s("Optional Jira issue type when creating (default Task)") } } }
+              "create_type": s("Optional Jira issue type when creating (default Task)") } } },
+        { "name": "work_report",
+          "description": "Generate a team & product-ready standup or weekly impact report from real merged PRs, Jira deliverables, and DORA flow metrics.",
+          "inputSchema": { "type": "object", "properties": {
+              "kind": { "type": "string", "enum": ["standup", "week"], "description": "Default: week" },
+              "days": { "type": "integer", "description": "Optional custom lookback window in days" },
+              "raw": { "type": "boolean", "description": "Return fast deterministic summary without calling Claude CLI (default false)" },
+              "lang": s("Optional language code (e.g. en, es)") } } }
     ])
 }
 
@@ -320,6 +327,17 @@ fn call(db: &Db, name: &str, a: &Value) -> Result<Value> {
                 let applied = dora::apply_fix(db, &plan)?;
                 json!({ "plan": plan, "applied": applied })
             }
+        }
+        "work_report" => {
+            let kind = str_arg("kind").map(report::ReportKind::parse).transpose()?.unwrap_or(report::ReportKind::Week);
+            let days = a.get("days").and_then(Value::as_i64);
+            let raw = a.get("raw").and_then(Value::as_bool).unwrap_or(false);
+            let lang = str_arg("lang").map(String::from);
+            let out = report::generate(
+                db,
+                &report::ReportOptions { kind: Some(kind), days, model: None, lang, raw, save: false },
+            )?;
+            serde_json::to_value(out)?
         }
         other => return Err(anyhow!("unknown tool '{other}'")),
     })

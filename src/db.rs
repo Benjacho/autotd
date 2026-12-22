@@ -289,6 +289,19 @@ impl PullRequest {
     }
 }
 
+/// A persisted team/product standup or weekly impact report stored in the local ledger.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReportRecord {
+    pub id: i64,
+    /// standup | week
+    pub kind: String,
+    pub period_start: String,
+    pub period_end: String,
+    pub model: String,
+    pub text: String,
+    pub created_at: String,
+}
+
 pub struct Db {
     conn: Connection,
 }
@@ -521,6 +534,14 @@ impl Db {
                jira_key TEXT NOT NULL COLLATE NOCASE,
                linked_at TEXT NOT NULL,
                PRIMARY KEY(pr_url, jira_key));
+             CREATE TABLE IF NOT EXISTS report_log(
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               kind TEXT NOT NULL,
+               period_start TEXT NOT NULL,
+               period_end TEXT NOT NULL,
+               model TEXT NOT NULL,
+               text TEXT NOT NULL,
+               created_at TEXT NOT NULL);
              PRAGMA foreign_keys=ON;",
         )?;
         let has_meta = conn.prepare("SELECT 1 FROM pragma_table_info('todos') WHERE name='meta'")?.exists([])?;
@@ -1541,6 +1562,41 @@ impl Db {
             params![pr_url, jira_key.trim().to_uppercase(), now()],
         )?;
         Ok(())
+    }
+
+    /// Persist a generated standup or weekly report in the local impact ledger and index it for search.
+    pub fn save_report(&self, kind: &str, period_start: &str, period_end: &str, model: &str, text: &str) -> Result<i64> {
+        let n = now();
+        self.conn.execute(
+            "INSERT INTO report_log(kind, period_start, period_end, model, text, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![kind, period_start, period_end, model, text, n],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        let title = format!("{kind} report ({}..{})", period_start.get(..10).unwrap_or(period_start), period_end.get(..10).unwrap_or(period_end));
+        let _ = self.index("report", &id.to_string(), "", &n, &title, text);
+        Ok(id)
+    }
+
+    /// Recent persisted reports, newest first.
+    pub fn reports(&self, kind: Option<&str>, limit: usize) -> Result<Vec<ReportRecord>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, kind, period_start, period_end, model, text, created_at
+             FROM report_log
+             WHERE (?1 IS NULL OR kind=?1 COLLATE NOCASE)
+             ORDER BY created_at DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![kind, limit as i64], |r| {
+            Ok(ReportRecord {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                period_start: r.get(2)?,
+                period_end: r.get(3)?,
+                model: r.get(4)?,
+                text: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 }
 

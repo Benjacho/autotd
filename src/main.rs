@@ -7,6 +7,7 @@ mod jira;
 mod mcp;
 mod memory;
 mod page;
+mod report;
 mod review;
 mod tui;
 mod verify;
@@ -279,6 +280,38 @@ enum Cmd {
     Pr {
         #[command(subcommand)]
         action: Option<PrCmd>,
+    },
+    /// Generate a team & product-ready standup or weekly impact report from real PRs & Jira deliverables
+    Report {
+        /// Daily standup (last 24h; 72h on Mondays)
+        #[arg(long)]
+        standup: bool,
+        /// Weekly impact report (last 7 days; default when neither --standup nor --week is set)
+        #[arg(long)]
+        week: bool,
+        /// Custom lookback window in days
+        #[arg(long)]
+        days: Option<i64>,
+        /// Refresh Jira and GitHub PRs before generating the report
+        #[arg(long)]
+        sync: bool,
+        /// Copy the generated report directly to the system clipboard
+        #[arg(long)]
+        copy: bool,
+        /// Instant deterministic report without calling Claude CLI
+        #[arg(long)]
+        raw: bool,
+        /// Claude CLI model alias or ID (defaults to `report_model` config or `sonnet`)
+        #[arg(long)]
+        model: Option<String>,
+        /// Output language (defaults to `dora_triage_lang` config or `en`)
+        #[arg(long)]
+        lang: Option<String>,
+        /// Show previously saved reports from the local ledger
+        #[arg(long)]
+        history: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Guided setup wizard: Jira auth, board auto-discovery, GitHub DORA scope, and hooks
     Init {
@@ -874,6 +907,53 @@ fn main() -> Result<()> {
                 }
             }
         },
+        Cmd::Report { standup, week, days, sync, copy, raw, model, lang, history, json } => {
+            let kind = if standup && !week {
+                report::ReportKind::Standup
+            } else {
+                report::ReportKind::Week
+            };
+            if history {
+                let filter = if standup {
+                    Some("standup")
+                } else if week {
+                    Some("week")
+                } else {
+                    None
+                };
+                let rows = db.reports(filter, 10)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rows)?);
+                } else if rows.is_empty() {
+                    println!("No saved reports yet. Run `td report --standup` or `td report --week`.");
+                } else {
+                    for r in rows {
+                        let start_d = r.period_start.get(..10).unwrap_or(&r.period_start);
+                        let end_d = r.period_end.get(..10).unwrap_or(&r.period_end);
+                        let first_line = r.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                        println!("#{:<3} [{}] {}..{} ({}) — {}", r.id, r.kind, start_d, end_d, r.model, first_line);
+                    }
+                }
+                return Ok(());
+            }
+            if sync {
+                let _ = jira::sync(&db);
+                let _ = dora::sync_prs(&db);
+            }
+            let out = report::generate(
+                &db,
+                &report::ReportOptions { kind: Some(kind), days, model, lang, raw, save: true },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("{}", out.text);
+                if copy {
+                    report::copy_to_clipboard(&out.text)?;
+                    eprintln!("\n(Copied {} report to clipboard)", out.kind.as_str());
+                }
+            }
+        }
         Cmd::Init { board, dry_run } => init::run(&db, board.as_deref(), dry_run)?,
         Cmd::Config { action } => match action {
             Some(ConfigCmd::Set { key, value }) => {
@@ -899,6 +979,7 @@ fn main() -> Result<()> {
                 println!("dora_auto_trigger     {}", c.dora_auto_trigger.as_deref().unwrap_or("pr"));
                 println!("dora_triage_lang      {}", c.dora_triage_lang.as_deref().unwrap_or("en"));
                 println!("dora_triage_link_done {}", c.dora_triage_link_done_enabled());
+                println!("report_model          {}", c.report_model.as_deref().unwrap_or("sonnet"));
                 if c.dora_stale_wip_hours.is_some()
                     || c.dora_pr_review_hours.is_some()
                     || c.dora_max_wip.is_some()
