@@ -898,6 +898,7 @@ fn main() -> Result<()> {
                 println!("dora_auto             {}", c.dora_auto_enabled());
                 println!("dora_auto_trigger     {}", c.dora_auto_trigger.as_deref().unwrap_or("pr"));
                 println!("dora_triage_lang      {}", c.dora_triage_lang.as_deref().unwrap_or("en"));
+                println!("dora_triage_link_done {}", c.dora_triage_link_done_enabled());
                 if c.dora_stale_wip_hours.is_some()
                     || c.dora_pr_review_hours.is_some()
                     || c.dora_max_wip.is_some()

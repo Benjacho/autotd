@@ -41,6 +41,10 @@ pub struct Config {
     pub dora_auto_trigger: Option<String>,
     /// Language for AI-triaged Jira titles & descriptions: "en" (default), "es", etc.
     pub dora_triage_lang: Option<String>,
+    /// Allow AI triage to link new PRs to recently closed (`Done`) Jira tickets.
+    /// Defaults to false (open tickets only) so new work on another day gets its own ticket for DORA metrics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dora_triage_link_done: Option<bool>,
     pub dora_stale_wip_hours: Option<u64>,
     pub dora_pr_review_hours: Option<u64>,
     pub dora_max_wip: Option<usize>,
@@ -106,11 +110,14 @@ impl Config {
             "dora_triage_lang" => {
                 c.dora_triage_lang = v.map(|raw| raw.trim().to_lowercase());
             }
+            "dora_triage_link_done" => {
+                c.dora_triage_link_done = v.map(|s| parse_bool(&s)).transpose()?;
+            }
             "dora_stale_wip_hours" => c.dora_stale_wip_hours = v.map(|s| s.parse()).transpose().context("must be an integer (hours)")?,
             "dora_pr_review_hours" => c.dora_pr_review_hours = v.map(|s| s.parse()).transpose().context("must be an integer (hours)")?,
             "dora_max_wip" => c.dora_max_wip = v.map(|s| s.parse()).transpose().context("must be an integer")?,
             "dora_max_pr_lines" => c.dora_max_pr_lines = v.map(|s| s.parse()).transpose().context("must be an integer (lines)")?,
-            other => bail!("unknown key '{other}' (jira_base_url, jira_email, jira_api_token, jira_jql, jira_default_project, jira_default_epic, jira_create_fields, repo_roots, memory_skip, dora_since, dora_orgs, dora_auto, dora_auto_trigger, dora_triage_lang, dora_stale_wip_hours, dora_pr_review_hours, dora_max_wip, dora_max_pr_lines)"),
+            other => bail!("unknown key '{other}' (jira_base_url, jira_email, jira_api_token, jira_jql, jira_default_project, jira_default_epic, jira_create_fields, repo_roots, memory_skip, dora_since, dora_orgs, dora_auto, dora_auto_trigger, dora_triage_lang, dora_triage_link_done, dora_stale_wip_hours, dora_pr_review_hours, dora_max_wip, dora_max_pr_lines)"),
         }
         std::fs::create_dir_all(data_dir())?;
         std::fs::write(&path, serde_json::to_string_pretty(&c)?)?;
@@ -129,6 +136,10 @@ impl Config {
     pub fn dora_auto_enabled(&self) -> bool {
         self.dora_auto
             .unwrap_or_else(|| self.dora_auto_create.unwrap_or(false) || self.dora_auto_transition.unwrap_or(false))
+    }
+
+    pub fn dora_triage_link_done_enabled(&self) -> bool {
+        self.dora_triage_link_done.unwrap_or(false)
     }
 }
 
