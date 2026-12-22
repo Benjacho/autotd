@@ -1490,6 +1490,37 @@ fn stage_for_linked_pr(db: &Db, key: &str, pr: &PullRequest) -> Option<Stage> {
     }
 }
 
+/// Cross-process lock guard for `auto_reconcile` so `td watch` and manual `td dora --auto`
+/// can never triage or create duplicate Jira tickets for the same PR concurrently.
+struct ReconcileLock(PathBuf);
+
+impl ReconcileLock {
+    fn try_acquire() -> Option<Self> {
+        let dir = crate::db::data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("dora-auto.lock");
+        // Recover from a crashed/stale lock older than 5 minutes
+        if let Ok(meta) = std::fs::metadata(&path)
+            && let Ok(modified) = meta.modified()
+            && modified.elapsed().is_ok_and(|d| d > std::time::Duration::from_secs(300))
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .ok()
+            .map(|_| Self(path))
+    }
+}
+
+impl Drop for ReconcileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Run opt-in automatic DORA reconciliation (safe & idempotent), using the `claude -p` triage agent
 /// to decide create / link / skip and write clean human Jira titles & descriptions.
 pub fn auto_reconcile(db: &Db) -> Result<Vec<String>> {
@@ -1497,6 +1528,9 @@ pub fn auto_reconcile(db: &Db) -> Result<Vec<String>> {
     if !cfg.ready() || !cfg.dora_auto_enabled() {
         return Ok(vec![]);
     }
+    let Some(_lock) = ReconcileLock::try_acquire() else {
+        return Ok(vec![]);
+    };
     let trigger = cfg.dora_auto_trigger.as_deref().unwrap_or("pr");
     let mut actions = Vec::new();
     let alerts = evaluate(db)?;
