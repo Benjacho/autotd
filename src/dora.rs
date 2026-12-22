@@ -1262,9 +1262,9 @@ Return ONE JSON object and nothing else:\n\
 {{\"action\":\"link|create|skip\",\"reason\":\"<1 short sentence>\",\"jira_keys\":[<existing task key(s) if action=link, else empty array>],\"project\":<project key e.g. PROJ if action=create, else null>,\"parent_epic\":<epic key e.g. PROJ-10 if action=create, else null>,\"summary\":\"<clean human title <= 85 chars, no feat(scope): prefixes>\",\"description\":\"<2-4 clear sentences: problem solved and what changed>\"}}\n\
 Rules:\n\
 - PRs <-> Jira Tasks are many-to-many (N:N), where 1 Jira Task = 1 cohesive unit of work. Do NOT create 1 ticket per PR when multiple PRs serve the same underlying feature, bugfix, or multi-repo deliverable (e.g. backend + frontend, follow-up fix, tests, refactor for the same goal).\n\
-- action=\"link\": PREFERRED whenever this PR/branch advances the same fundamental work as {link_scope} — even across different repositories! Usually link 1 key; include 2+ keys in \"jira_keys\" ONLY when this single PR genuinely delivers work for multiple listed Tasks. Do NOT link directly to an Epic (to attach a new Task under an Epic, use action=\"create\" with parent_epic set to that Epic).\n\
+- action=\"link\": Use ONLY when this PR/branch is genuinely part of the SAME specific feature, bugfix, or multi-repo deliverable as {link_scope}. Usually link 1 key; include 2+ keys in \"jira_keys\" ONLY when this single PR genuinely delivers work for multiple listed Tasks. NEVER stretch to link to an unrelated or broad ticket just because nothing else is open, and NEVER link directly to an Epic (to attach a new Task under an Epic, use action=\"create\" with parent_epic set to that Epic).\n\
 - action=\"skip\": ONLY for non-deliverable noise such as Dependabot/lockfile bumps, pure formatting/typo chores, throwaway experiments, or personal non-company projects.\n\
-- action=\"create\": ONLY when this is real engineering work that represents a genuinely distinct unit of work not already covered by any listed Task. Use the default project and parent epic unless another listed project/epic is clearly a better fit.\n\
+- action=\"create\": Use whenever this is real engineering work not directly covered by an existing listed Task (including when no open Tasks match). Use the default project and parent epic unless another listed project/epic is clearly a better fit.\n\
 - {lang_rule}\n\
 - Never include secrets, tokens, emails, or raw stack traces.\n\n--- DATA ---\n"
     )
@@ -1345,14 +1345,15 @@ fn parse_triage(
 }
 
 fn triage_context_header(db: &Db, cfg: &Config, repo: &str) -> (String, HashSet<String>) {
-    let default_proj = cfg.jira_default_project.as_deref().unwrap_or("(not set)");
+    let default_proj_opt = cfg.jira_default_project.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let default_proj = default_proj_opt.unwrap_or("(not set)");
     let default_epic_opt = cfg.jira_default_epic.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let default_epic = default_epic_opt.unwrap_or("(none)");
     let link_done = cfg.dora_triage_link_done_enabled();
     let heading = if link_done {
-        "Open & recent Jira issues (with already-linked PRs — prefer linking related PRs to an existing Task):"
+        "Open & recent Jira issues (with already-linked PRs):"
     } else {
-        "Open Jira issues (with already-linked PRs — prefer linking related PRs to an existing open Task; closed/Done tickets are excluded):"
+        "Open Jira issues in the target project (with already-linked PRs; closed/Done tickets and other projects are excluded):"
     };
     let mut data = format!(
         "Organization filter: {}\nDefault Jira project: {default_proj}\nDefault parent Epic (use as parent_epic, do NOT link PRs directly to it): {default_epic}\n\n{heading}\n",
@@ -1363,6 +1364,16 @@ fn triage_context_header(db: &Db, cfg: &Config, repo: &str) -> (String, HashSet<
     for t in db.jira_todos(40).unwrap_or_default() {
         let Some(k) = &t.jira_key else { continue };
         let key_up = k.to_uppercase();
+        // When a default project is configured (e.g. GSLS), only consider tickets in that project so
+        // unrelated projects or cross-project Epics can never be linked or closed by mistake.
+        if let Some(proj) = default_proj_opt {
+            let key_prefix = key_up.split('-').next().unwrap_or("");
+            let matches_proj = key_prefix.eq_ignore_ascii_case(proj)
+                || t.project.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(proj));
+            if !matches_proj {
+                continue;
+            }
+        }
         let is_done = t.status == "done" || t.jira_status_category.as_deref() == Some("done");
         if is_done
             && (!link_done || t.done_at.as_deref().unwrap_or(&t.updated_at) < recent_done_cutoff.as_str())
@@ -1389,6 +1400,9 @@ fn triage_context_header(db: &Db, cfg: &Config, repo: &str) -> (String, HashSet<
                 .collect();
             data.push_str(&format!("    linked PRs: {}\n", pr_list.join(" ; ")));
         }
+    }
+    if valid_keys.is_empty() {
+        data.push_str("  (none — no eligible open Tasks to link; use action=\"create\" for real engineering work or \"skip\" for noise)\n");
     }
     let sessions = db.sessions(Some(repo), None, None, 2).unwrap_or_default();
     if !sessions.is_empty() {
@@ -2268,6 +2282,25 @@ mod tests {
         assert!(valid_with_done.contains("ENG-50"));
         assert!(valid_with_done.contains("ENG-52"));
         assert!(ctx_with_done.contains("ENG-52"));
+
+        // When jira_default_project is set, issues from other projects are excluded from triage link candidates
+        db.upsert_jira(&JiraIssue {
+            key: "OTHER-9".into(),
+            summary: "Unrelated project epic".into(),
+            status: "To Do".into(),
+            status_category: Some("new".into()),
+            status_since: Some("2026-12-21T10:00:00Z".into()),
+            updated_at: Some("2026-12-21T10:00:00Z".into()),
+            done: false,
+            url: None,
+            project: Some("OTHER".into()),
+        })
+        .unwrap();
+        let scoped_cfg = Config { jira_default_project: Some("ENG".into()), ..Default::default() };
+        let (ctx_scoped, valid_scoped) = triage_context_header(&db, &scoped_cfg, "api");
+        assert!(valid_scoped.contains("ENG-50"));
+        assert!(!valid_scoped.contains("OTHER-9"));
+        assert!(!ctx_scoped.contains("OTHER-9"));
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
