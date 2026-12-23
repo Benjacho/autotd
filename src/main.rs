@@ -10,6 +10,7 @@ mod page;
 mod report;
 mod review;
 mod tui;
+mod update;
 mod verify;
 
 use anyhow::Result;
@@ -322,6 +323,17 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Check for updates and self-update `td` from GitHub Releases
+    Update {
+        /// Only check if a newer version is available without installing
+        #[arg(long)]
+        check: bool,
+        /// Reinstall the latest release even if already on the same version
+        #[arg(long)]
+        force: bool,
+        #[arg(long, hide = true)]
+        background: bool,
+    },
     /// Show configuration, or set a value: td config set jira_base_url https://x.atlassian.net
     Config {
         #[command(subcommand)]
@@ -402,6 +414,17 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     if matches!(cli.cmd, Some(Cmd::Mcp)) {
         return mcp::serve();
+    }
+    if let Some(Cmd::Update { check, force, background }) = cli.cmd {
+        if background {
+            update::run_background_update();
+            return Ok(());
+        }
+        println!("{}", update::run_update(check, force)?);
+        return Ok(());
+    }
+    if !matches!(cli.cmd, Some(Cmd::Context { .. } | Cmd::Watch { .. })) {
+        update::maybe_spawn_background_update();
     }
     let db = Db::open()?;
     let Some(cmd) = cli.cmd else { return tui::start(db) };
@@ -955,6 +978,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Init { board, dry_run } => init::run(&db, board.as_deref(), dry_run)?,
+        Cmd::Update { .. } => unreachable!(),
         Cmd::Config { action } => match action {
             Some(ConfigCmd::Set { key, value }) => {
                 jira::Config::set(&key, &value)?;
@@ -980,6 +1004,7 @@ fn main() -> Result<()> {
                 println!("dora_triage_lang      {}", c.dora_triage_lang.as_deref().unwrap_or("en"));
                 println!("dora_triage_link_done {}", c.dora_triage_link_done_enabled());
                 println!("report_model          {}", c.report_model.as_deref().unwrap_or("sonnet"));
+                println!("auto_update           {}", c.auto_update_enabled());
                 if c.dora_stale_wip_hours.is_some()
                     || c.dora_pr_review_hours.is_some()
                     || c.dora_max_wip.is_some()

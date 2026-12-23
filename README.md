@@ -25,38 +25,37 @@ When you ship fast across Claude Code, T3 Code, and multiple repositories, two t
 
 ## Quick start
 
-Works on **macOS, Linux, and Windows** (SQLite is bundled — no extra database libraries needed):
+Prebuilt binaries for **macOS, Linux, and Windows** (no Rust or extra database libraries needed — SQLite is bundled):
 
+**macOS & Linux**
 ```bash
-cargo install --git https://github.com/Benjacho/autotd
+curl -fsSL https://raw.githubusercontent.com/Benjacho/autotd/main/install.sh | sh
 td init
-```
-
-<details>
-<summary>Need Rust or GitHub CLI first? (macOS, Linux, Windows)</summary>
-
-**macOS**
-```bash
-brew install rustup gh && rustup-init -y && gh auth login
-```
-
-**Linux (Ubuntu / Debian)**
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-sudo apt-get update && sudo apt-get install -y build-essential gh && gh auth login
 ```
 
 **Windows (PowerShell)**
 ```powershell
-winget install Rustlang.Rustup GitHub.cli
-# Reopen PowerShell so `cargo` and `gh` are on PATH, then:
-gh auth login
+irm https://raw.githubusercontent.com/Benjacho/autotd/main/install.ps1 | iex
+td init
 ```
-*(If `rustup` prompts for C++ build tools on Windows, accept the default Visual Studio Build Tools option.)*
+
+<details>
+<summary>Alternative: install from source with Cargo, or install GitHub CLI (`gh`)</summary>
+
+```bash
+cargo install --git https://github.com/Benjacho/autotd
+```
+
+For GitHub PR tracking and `[KEY]` title tagging, install and log in to GitHub CLI (`gh`):
+- **macOS:** `brew install gh && gh auth login`
+- **Linux (Ubuntu/Debian):** `sudo apt-get update && sudo apt-get install -y gh && gh auth login`
+- **Windows:** `winget install GitHub.cli && gh auth login`
 
 </details>
 
-That's it. `td init` handles everything interactively in ~60 seconds:
+`td` checks for new GitHub Releases in the background automatically when you open it (disable with `td config set auto_update false`), or you can run `td update` anytime.
+
+`td init` handles everything interactively in ~60 seconds:
 - Connects to Jira Cloud and **auto-discovers your board** from a pasted board URL (project key, board labels, issue type, required custom fields, and open epics).
 - Scopes GitHub PR tracking to your work org(s) and starts from a clean baseline so old PRs don't flood your alerts.
 - Registers the Claude Code MCP server, installs the session-start context hook, optionally sets up the background watcher, and runs your first sync.
@@ -82,6 +81,7 @@ td report --week --copy     # weekly impact & deliverables digest copied to clip
 td context                  # resume context for the current repository
 td recall "auth timeout"    # search past session decisions, findings, and commits
 td brief                    # read today's brief (--refresh to rewrite, --open for browser view)
+td update                   # check and self-update to the latest GitHub Release
 ```
 
 In the **Jira** tab of `td` (keyboard and mouse supported — click tabs/rows, double-click to open or fix, scroll any pane):
@@ -114,10 +114,9 @@ How `pushed_branch` works:
 
 ## Requirements & platform support
 
-- **Rust** (`cargo`) to build and install.
 - **GitHub CLI** (`gh`, authenticated) for PR tracking and `[KEY]` title tagging.
-- **Claude CLI** (`claude`, optional) for AI session memory, daily briefs, and Jira triage. Task management, Jira sync, PR linking, and DORA alerts work without it.
-- **OS:** **macOS, Linux, and Windows.** The background watcher (`td watch --install`) uses LaunchAgent on macOS, a `systemd --user` service on Linux, and Task Scheduler on Windows.
+- **Claude CLI** (`claude`, optional) for AI session memory, daily briefs, team/product reports, and Jira triage. Task management, Jira sync, PR linking, and DORA alerts work without it.
+- **OS:** **macOS, Linux, and Windows.** Prebuilt binaries via `install.sh` / `install.ps1` with built-in auto-updates (`td update`). The background watcher (`td watch --install`) uses LaunchAgent on macOS, a `systemd --user` service on Linux, and Task Scheduler on Windows.
 
 ## License
 

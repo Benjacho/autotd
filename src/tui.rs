@@ -442,6 +442,11 @@ impl App {
         self.focus = self.db.focus_on(&today())?;
         let open_today = self.db.list(View::Today, None)?.iter().filter(|t| t.status != "done").count();
         self.counts = [open_today, self.db.list(View::Open, None)?.len(), self.db.list(View::Jira, None)?.len()];
+        if self.message.is_empty()
+            && let Some(notice) = crate::update::take_updated_notice()
+        {
+            self.message = notice;
+        }
         Ok(())
     }
 
